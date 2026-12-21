@@ -382,6 +382,7 @@ function FilesBrowser({
     onSpringOpen: (dir) => load(dir),
     onAnnounce,
     getDownloadUrl,
+    onDragFinished: () => setDraggingPaths(null),
   });
   const dropStateFor = (dir) => (dnd.state.active && dnd.state.dir === dir ? (dnd.state.enabled ? 'ok' : 'no') : null);
 

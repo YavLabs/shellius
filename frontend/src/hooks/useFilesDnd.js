@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import {
   INTERNAL_MIME,
   autoScrollDelta,
@@ -75,15 +76,34 @@ export default function useFilesDnd({
   onSpringOpen,
   onAnnounce,
   getDownloadUrl,
+  onDragFinished,
   disabled = false,
 }) {
-  const [state, setState] = useState(IDLE);
+  const [state, setStateRaw] = useState(IDLE);
+  const current = useRef(IDLE);
+  // dragover is a "continuous" event for React, so its updates would wait for
+  // a scheduler task — and browsers can hold those back while a drag is in
+  // progress. Commit target changes synchronously (only when they change).
+  const setState = useCallback((next) => {
+    const prev = current.current;
+    if (
+      prev.active === next.active &&
+      prev.source === next.source &&
+      prev.dir === next.dir &&
+      prev.enabled === next.enabled &&
+      prev.reason === next.reason
+    ) {
+      return;
+    }
+    current.current = next;
+    flushSync(() => setStateRaw(next));
+  }, []);
   const depth = useRef(0);
   const spring = useRef(null);
   const scrollDelta = useRef(0);
   const raf = useRef(0);
   const cb = useRef({});
-  cb.current = { onUploadDrop, onMoveDrop, onSpringOpen, onAnnounce, getDownloadUrl };
+  cb.current = { onUploadDrop, onMoveDrop, onSpringOpen, onAnnounce, getDownloadUrl, onDragFinished };
 
   const stopScroll = () => {
     scrollDelta.current = 0;
@@ -95,7 +115,8 @@ export default function useFilesDnd({
     depth.current = 0;
     spring.current = null;
     stopScroll();
-    setState(IDLE);
+    current.current = IDLE;
+    setStateRaw(IDLE);
   }, []);
 
   useEffect(() => reset, [reset]);
@@ -150,11 +171,7 @@ export default function useFilesDnd({
     } else if (e.dataTransfer) {
       e.dataTransfer.dropEffect = 'none';
     }
-    setState((prev) =>
-      prev.active && prev.source === v.source && prev.dir === v.dir && prev.enabled === v.enabled && prev.reason === v.reason
-        ? prev
-        : { active: true, source: v.source, dir: v.dir, kind: v.kind, enabled: v.enabled, reason: v.reason }
-    );
+    setState({ active: true, source: v.source, dir: v.dir, kind: v.kind, enabled: v.enabled, reason: v.reason });
 
     // Spring-loaded folders: open after hovering one long enough.
     const springTarget = v.kind === 'folder' && v.dir !== currentDir ? v.dir : null;
@@ -179,7 +196,8 @@ export default function useFilesDnd({
     if (depth.current === 0) {
       spring.current = null;
       stopScroll();
-      setState(IDLE);
+      current.current = IDLE;
+      setStateRaw(IDLE);
     }
   };
 
@@ -238,6 +256,21 @@ export default function useFilesDnd({
       cb.current.onAnnounce?.(
         `Dragging ${label}. Drop on a folder to move${entries.length === 1 ? ' it' : ' them'}, or press Escape to cancel.`
       );
+      // If the dragged row unmounts mid-drag (a spring-loaded folder opened),
+      // its dragend never reaches React. The first pointer move after the
+      // drag (none fire during one) cleans up instead.
+      const afterDrag = () => {
+        window.removeEventListener('pointermove', afterDrag, true);
+        window.removeEventListener('mousemove', afterDrag, true);
+        if (activeDrag) {
+          activeDrag = null;
+          endRef.current?.();
+        }
+      };
+      setTimeout(() => {
+        window.addEventListener('pointermove', afterDrag, true);
+        window.addEventListener('mousemove', afterDrag, true);
+      }, 0);
     },
     [disabled, sessionId, currentDir]
   );
@@ -252,6 +285,12 @@ export default function useFilesDnd({
     },
     [reset]
   );
+
+  const endRef = useRef(null);
+  endRef.current = () => {
+    reset();
+    cb.current.onDragFinished?.();
+  };
 
   const rootProps = { onDragEnter, onDragOver, onDragLeave, onDrop };
   return { state, rootProps, startDrag, endDrag, reset };
