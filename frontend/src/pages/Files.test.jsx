@@ -197,6 +197,13 @@ describe('Files page — rail', () => {
     expect(await screen.findByRole('grid', { name: 'Files' })).toBeInTheDocument();
   });
 
+  it('a server without SFTP (502 SFTP_UNAVAILABLE) says so clearly', async () => {
+    setup({ sessions: [] });
+    fss.openFilesSession.mockRejectedValue(apiErr(502, 'SFTP_UNAVAILABLE'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Open files on demo-prod-01' }));
+    expect(await screen.findByText(/does not offer SFTP/)).toBeInTheDocument();
+  });
+
   it('requests access from the page with "Files only" selected by default', async () => {
     setup({ sessions: [] });
     ar.createAccessRequest.mockResolvedValue({ id: 'r9', status: 'PENDING' });

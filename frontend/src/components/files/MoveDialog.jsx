@@ -3,7 +3,8 @@ import { ChevronRight, CornerLeftUp, Folder, Loader2 } from 'lucide-react';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogBody, DialogFooter } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { listFiles } from '@/services/fileTransferService';
-import { fileErrorMessage, parentPath, pathSegments } from '@/lib/fileTransfer';
+import { parentPath, pathSegments } from '@/lib/fileTransfer';
+import { filesErrorMessage as fileErrorMessage } from '@/lib/files/errors';
 import { moveTargetState } from '@/lib/files/dnd';
 import { cn } from '@/lib/utils';
 

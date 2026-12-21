@@ -29,7 +29,6 @@ import {
 import {
   baseName,
   fileErrorCode,
-  fileErrorMessage,
   formatBytes,
   joinPath,
   parentPath,
@@ -37,6 +36,7 @@ import {
   startNativeDownload,
 } from '@/lib/fileTransfer';
 import { DEFAULT_SORT, visibleEntries } from '@/lib/files/entries';
+import { filesErrorMessage } from '@/lib/files/errors';
 import { actionState, contextMenuModel } from '@/lib/files/actions';
 import {
   allSelected,
@@ -68,17 +68,10 @@ function gridColumns(el) {
   return n === -1 ? cards.length : Math.max(1, n);
 }
 
-/**
- * Like fileErrorMessage, plus SFTP_PERMISSION_DENIED (the contract's code for
- * an SFTP EACCES; lib/fileTransfer maps only the older PERMISSION_DENIED).
- */
-const messageFor = (err, fallback) =>
-  fileErrorCode(err) === 'SFTP_PERMISSION_DENIED'
-    ? 'Permission denied: the server does not let this account open that path.'
-    : fileErrorMessage(err, fallback);
+const messageFor = (err, fallback) => filesErrorMessage(err, fallback);
 
 /** Error codes that mean "this server can't do SFTP" (backend wording may vary). */
-const SFTP_UNAVAILABLE = new Set(['SFTP_UNAVAILABLE', 'SFTP_NOT_AVAILABLE', 'SFTP_SUBSYSTEM_FAILED', 'SFTP_SUBSYSTEM_UNAVAILABLE']);
+const SFTP_UNAVAILABLE = new Set(['SFTP_UNAVAILABLE']);
 
 /**
  * FilesBrowser — one open Files session: header (breadcrumb, access badge,
@@ -193,6 +186,7 @@ function FilesBrowser({
         t = await createZipTicket(sessionId, items.map((e) => e.path));
         name = `${baseName(path)}-${items.length}-items.zip`;
       }
+      if (t.filename) name = t.filename; // the backend names the zip
       startNativeDownload(t.url, name);
       recordTransfer({ action: 'session.file.download_zip', path: items.length === 1 ? items[0].path : `${items.length} items in ${path}` });
       onToast({ text: `Downloading ${name}. Zip downloads cannot be paused or resumed.` });
@@ -284,7 +278,7 @@ function FilesBrowser({
         onAnnounce(`Moved ${what} to ${dest}.`);
       }
       if (res.failed.length && !movedFrom.length) {
-        onToast({ tone: 'error', text: `${res.failed.length === 1 ? baseName(res.failed[0].path) : `${res.failed.length} items`} not moved: ${fileErrorMessage({ code: res.failed[0].code, message: res.failed[0].message })}` });
+        onToast({ tone: 'error', text: `${res.failed.length === 1 ? baseName(res.failed[0].path) : `${res.failed.length} items`} not moved: ${messageFor({ code: res.failed[0].code, message: res.failed[0].message })}` });
       }
       return true;
     } catch (err) {
@@ -301,7 +295,7 @@ function FilesBrowser({
       const n = items.length - res.failed.length;
       items.filter((e) => !res.failed.some((f) => f.path === e.path)).forEach((e) => recordTransfer({ action: 'session.file.delete', path: e.path }));
       if (res.failed.length) {
-        onToast({ tone: 'error', text: `${res.failed.length} not deleted: ${fileErrorMessage({ code: res.failed[0].code, message: res.failed[0].message })}` });
+        onToast({ tone: 'error', text: `${res.failed.length} not deleted: ${messageFor({ code: res.failed[0].code, message: res.failed[0].message })}` });
       } else {
         onToast({ text: n === 1 ? `Deleted ${items[0].name}` : `Deleted ${n} items` });
       }
@@ -560,7 +554,7 @@ function FilesBrowser({
         organization. Ask an administrator if you need it.
       </StateMessage>
     );
-  } else if (error && (SFTP_UNAVAILABLE.has(errCode) || (!listing && /sftp/i.test(fileErrorMessage(error)) && (error?.response?.status || 0) >= 500))) {
+  } else if (error && SFTP_UNAVAILABLE.has(errCode)) {
     body = (
       <StateMessage icon={ServerOff} title="SFTP is not available on this server" tone="error">
         The server accepted the connection but refused the SFTP subsystem. Ask its administrator to enable{' '}
@@ -581,7 +575,7 @@ function FilesBrowser({
           </>
         }
       >
-        {denied ? 'The server does not let this account read that folder.' : fileErrorMessage(error, 'Failed to list files.')}
+        {denied ? 'The server does not let this account read that folder.' : messageFor(error, 'Failed to list files.')}
       </StateMessage>
     );
   } else if (listing) {
@@ -782,7 +776,7 @@ function FilesBrowser({
         title="New folder"
         label={`Folder name in ${path || ''}`}
         submitLabel="Create"
-        errorMessage={(err) => fileErrorMessage(err, 'Could not create the folder.')}
+        errorMessage={(err) => messageFor(err, 'Could not create the folder.')}
         onClose={() => setNewFolderOpen(false)}
         onSubmit={async (name) => {
           await makeDirectory(sessionId, joinPath(path, name));
@@ -797,7 +791,7 @@ function FilesBrowser({
         label="New name"
         initialValue={renameTarget?.name || ''}
         submitLabel="Rename"
-        errorMessage={(err) => fileErrorMessage(err, 'Rename failed.')}
+        errorMessage={(err) => messageFor(err, 'Rename failed.')}
         onClose={() => setRenameTarget(null)}
         onSubmit={async (name) => {
           if (name !== renameTarget.name) {

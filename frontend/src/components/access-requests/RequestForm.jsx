@@ -170,6 +170,10 @@ function RequestForm({ open, onClose, onSuccess, initialServerId = '', filesPage
       setError('An RDP account is required.');
       return;
     }
+    if (isRdp && filesOnlyForced) {
+      setError('The policy for this server allows files-only access, so RDP is not available on it.');
+      return;
+    }
     const requestedDuration = toSeconds(durationAmount, durationUnit);
     if (!requestedDuration || requestedDuration <= 0) {
       setError('Enter a valid duration.');
@@ -329,6 +333,12 @@ function RequestForm({ open, onClose, onSuccess, initialServerId = '', filesPage
             </p>
           )}
         </div>
+
+        {isRdp && filesOnlyForced && (
+          <p className="rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-400">
+            The policy for this server allows files-only (SFTP) access. Switch to SSH to request it.
+          </p>
+        )}
 
         {showAccessType && (
           <fieldset>

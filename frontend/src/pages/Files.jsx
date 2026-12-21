@@ -18,7 +18,7 @@ import { listServers } from '@/services/serverService';
 import { getAccessIntent, getAccessIntents } from '@/services/accessRequestService';
 import { listFiles } from '@/services/fileTransferService';
 import { isServerOnboarded } from '@/lib/serverStatus';
-import { fileErrorMessage } from '@/lib/fileTransfer';
+import { filesErrorMessage } from '@/lib/files/errors';
 import { DEFAULT_SORT } from '@/lib/files/entries';
 import { browsersReducer, emptyBrowser } from '@/lib/files/browserState';
 import { canReconnectAfter, endReasonCopy, newlyApproved, railSections, serverLabel, sessionLabel } from '@/lib/files/rail';
@@ -37,7 +37,7 @@ async function intentsFor(ids) {
   return out;
 }
 
-const apiMessage = (err, fallback) => err?.response?.data?.error?.message || err?.message || fallback;
+const apiMessage = (err, fallback) => filesErrorMessage(err, fallback);
 
 /**
  * Files — standalone web file manager over SFTP (2.2.0-files-page.md).
@@ -208,7 +208,7 @@ function Files() {
           const name = uniqueName(it.name, (listing.entries || []).map((e) => e.name));
           uploads.rename(it.id, { name, path: `${it.dir.replace(/\/$/, '')}/${name}` });
         } catch (err) {
-          showToast({ tone: 'error', text: fileErrorMessage(err, 'Could not pick a new name.') });
+          showToast({ tone: 'error', text: filesErrorMessage(err, 'Could not pick a new name.') });
           uploads.skip(it.id);
         }
       }
