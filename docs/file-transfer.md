@@ -94,10 +94,12 @@ access request form shows **I need to upload files**. Under `FULL` the box is
 shown ticked and disabled ("upload is allowed by policy"). From the CLI, pass
 `--upload`, or press `ctrl+t` on the request form.
 
-**Approving.** Approvers see an **Upload requested** badge and can choose
-**Approve without upload**. A request that is auto-approved by an
-`UPLOAD_ON_REQUEST` policy gets upload if it asked for it. Approval by email
-link or chat approves upload as requested.
+**Approving.** Approvers see an **Upload requested** badge and choose
+**Approve with upload** or **Approve without upload**. A request that is
+auto-approved by an `UPLOAD_ON_REQUEST` policy gets upload if it asked for it.
+The approval email and the chat message say when upload was requested;
+approving from the email link's page or a chat button grants download only
+unless the approver presses **Approve with upload**.
 
 The resulting mode (`NONE`, `DOWNLOAD` or `FULL`) is fixed on the request at
 approval time and enforced by the API on every file call. The UI only hides

@@ -22,11 +22,13 @@ describe('ApprovalCard upload options', () => {
     await waitFor(() => expect(ar.reviewAccessRequest).toHaveBeenCalledWith('ar1', { decision: 'approve' }));
   });
 
-  it('upload requested: badge, approve with upload sends nothing extra', async () => {
+  it('upload requested: badge, "Approve with upload" sends allowUpload:true explicitly', async () => {
     render(<ApprovalCard request={pending({ fileUploadRequested: true })} />);
     expect(screen.getByText('Upload requested')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Approve with upload/ }));
-    await waitFor(() => expect(ar.reviewAccessRequest).toHaveBeenCalledWith('ar1', { decision: 'approve' }));
+    await waitFor(() =>
+      expect(ar.reviewAccessRequest).toHaveBeenCalledWith('ar1', { decision: 'approve', allowUpload: true })
+    );
   });
 
   it('"Approve without upload" sends allowUpload:false', async () => {

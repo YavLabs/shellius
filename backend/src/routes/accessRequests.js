@@ -382,7 +382,10 @@ router.patch(
       decision: req.body.decision,
       approvedDuration: req.body.approvedDuration,
       deniedReason: req.body.deniedReason,
-      allowUpload: req.body.allowUpload,
+      // The web review UI makes the choice explicitly (two buttons); this
+      // route keeps the contract's default, omitted = upload as requested.
+      // Every other approval path (email link, chat) defaults to no upload.
+      allowUpload: req.body.allowUpload !== false,
     });
     res.json({ success: true, data: { accessRequest } });
   })

@@ -183,6 +183,41 @@ describe('POST /api/chat/slack/interactions (live DB)', () => {
     expect(entry.actorId).toBe(approver.id);
   });
 
+  test('upload requested: Approve grants download only; only "Approve with upload" grants upload', async () => {
+    if (!reachable) return console.warn('[skip] DB unreachable');
+    const policy = await prisma.accessPolicy.create({
+      data: {
+        orgId: org.id,
+        name: 'slack-upload',
+        effect: 'ALLOW',
+        targetServerIds: [devServer.id],
+        allowedPrincipals: [],
+        maxSessionDuration: 7200,
+        requireApproval: true,
+        autoApprove: false,
+        priority: 10,
+        fileTransfer: 'UPLOAD_ON_REQUEST',
+        subjects: { create: [{ subjectType: 'USER', subjectId: requester.id }] },
+      },
+    });
+    try {
+      const plain = await makeRequest(devServer);
+      await prisma.accessRequest.update({ where: { id: plain.id }, data: { fileUploadRequested: true } });
+      const r1 = await slackPost(app, pressPayload(plain.id, 'U_APPROVER'));
+      expect(r1.body.text).toMatch(/Approved/);
+      expect((await prisma.accessRequest.findUnique({ where: { id: plain.id } })).fileTransferMode).toBe('DOWNLOAD');
+
+      const withUpload = await makeRequest(devServer);
+      await prisma.accessRequest.update({ where: { id: withUpload.id }, data: { fileUploadRequested: true } });
+      const r2 = await slackPost(app, pressPayload(withUpload.id, 'U_APPROVER', { actionId: 'approve_request_upload', verb: 'approve_upload' }));
+      expect(r2.body.text).toMatch(/Approved with upload/);
+      expect((await prisma.accessRequest.findUnique({ where: { id: withUpload.id } })).fileTransferMode).toBe('FULL');
+    } finally {
+      await prisma.policySubject.deleteMany({ where: { policyId: policy.id } });
+      await prisma.accessPolicy.delete({ where: { id: policy.id } });
+    }
+  });
+
   test('deny works the same way', async () => {
     if (!reachable) return console.warn('[skip] DB unreachable');
     const ar = await makeRequest(devServer);
