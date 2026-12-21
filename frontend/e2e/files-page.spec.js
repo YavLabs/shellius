@@ -180,6 +180,18 @@ test.describe('Files page', () => {
 
   test('requests files-only access from the page', async ({ page }) => {
     test.skip(!REQUEST_HOST, 'needs auth.filesPage.requestHost (an auto-approving host without access)');
+    // A previous run left this host approved; revoke that so the page offers
+    // "Request" again and the test can run back to back without re-seeding.
+    const found = await (await api(page, 'get', `/api/servers?page=1&pageSize=5&search=${REQUEST_HOST}`)).json();
+    const delta = (found?.data?.items ?? []).find((x) => x.hostname === REQUEST_HOST);
+    if (delta) {
+      const mine = await (await api(page, 'get', '/api/access-requests?tab=mine&status=APPROVED&limit=100')).json();
+      const items = mine?.data?.items ?? mine?.data?.accessRequests ?? [];
+      for (const r of items.filter((x) => x.serverId === delta.id)) {
+        await api(page, 'post', `/api/access-requests/${r.id}/revoke`, { reason: 'files-page.spec.js reset' });
+      }
+      if (items.some((x) => x.serverId === delta.id)) await page.reload();
+    }
     await page.getByRole('searchbox', { name: 'Search hosts' }).fill(REQUEST_HOST);
     await page.getByRole('button', { name: new RegExp(`^Request access to (E2E )?${REQUEST_HOST}$`) }).click();
     await expect(page.getByRole('radio', { name: /Files only \(no shell\)/ })).toBeChecked();

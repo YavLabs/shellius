@@ -655,6 +655,13 @@ function Step4({ form, onChange, errors }) {
         <FileTransferField value={form.fileTransfer} onChange={(v) => onChange('fileTransfer', v)} />
 
         <SwitchField
+          label="Files only (no shell)"
+          description="Every request matched by this policy gets SFTP access and nothing else: no terminal, and the signed certificate is restricted to SFTP so WinSCP or sftp can't open a shell either. Also applies to access already approved, from its next connection. Not available for RDP."
+          checked={!!form.filesOnly}
+          onCheckedChange={(v) => onChange('filesOnly', v)}
+        />
+
+        <SwitchField
           label="Allow SSH key download"
           description="Risky. Users can download a short-lived key pair and connect from outside the web terminal. Logged as a distinct audit event. A key can do everything SFTP allows, so files-only access gets one only when it allows upload (Full); download-only files access stays on the Files page."
           checked={!!form.allowKeyDownload}
@@ -722,6 +729,7 @@ function PolicyForm({ open, onClose, onSubmit, policy, onEvaluate }) {
     },
     allowKeyDownload: false,
     fileTransfer: 'DOWNLOAD_ONLY',
+    filesOnly: false,
     isBreakGlass: false,
     approverGroupId: null,
     approverRoles: [],
@@ -765,6 +773,7 @@ function PolicyForm({ open, onClose, onSubmit, policy, onEvaluate }) {
           },
           allowKeyDownload: !!policy.allowKeyDownload,
           fileTransfer: policy.fileTransfer || 'DOWNLOAD_ONLY',
+          filesOnly: !!policy.filesOnly,
           isBreakGlass: !!policy.isBreakGlass,
           approverGroupId: policy.approverGroupId || null,
           approverRoles: policy.approverRoles || [],
@@ -826,6 +835,7 @@ function PolicyForm({ open, onClose, onSubmit, policy, onEvaluate }) {
         osProvisioning: form.osProvisioning || {},
         allowKeyDownload: !!form.allowKeyDownload,
         fileTransfer: form.fileTransfer || 'DOWNLOAD_ONLY',
+        filesOnly: !!form.filesOnly,
         isBreakGlass: !!form.isBreakGlass,
         approverGroupId: form.approverGroupId || null,
         approverRoles: form.approverRoles || [],

@@ -64,4 +64,32 @@ describe('File transfer select', () => {
     await settle();
     expect(screen.getByLabelText('File transfer')).toHaveTextContent('Download only');
   });
+
+  it('loads and saves the files-only switch', async () => {
+    const policy = {
+      id: 'p2',
+      name: 'Files only',
+      effect: 'ALLOW',
+      priority: 1,
+      isActive: true,
+      subjects: [{ subjectType: 'ROLE', subjectId: 'member', label: 'Member' }],
+      allowedPrincipals: ['ubuntu'],
+      maxSessionDuration: 3600,
+      filesOnly: true,
+    };
+    const onSubmit = vi.fn(async () => {});
+    render(<PolicyForm open onClose={() => {}} onSubmit={onSubmit} policy={policy} />);
+    await settle();
+    const toggle = screen.getByRole('switch', { name: /Files only \(no shell\)/ });
+    expect(toggle).toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][0].filesOnly).toBe(true);
+
+    fireEvent.click(toggle);
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2));
+    expect(onSubmit.mock.calls[1][0].filesOnly).toBe(false);
+  });
 });
