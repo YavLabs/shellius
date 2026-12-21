@@ -1,0 +1,98 @@
+# test.yml — run every test suite on every pull request and on main.
+#
+# Until this existed, CI only built and pushed images, so nothing noticed when
+# the SAML fixture certificates were left out of git (*.pem is ignored) or when
+# a test depended on the local OpenSSH version. A PR now shows red before it
+# can be merged.
+
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend (jest)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: shellius
+          POSTGRES_PASSWORD: shellius_ci
+          POSTGRES_DB: shellius
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U shellius"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgresql://shellius:shellius_ci@127.0.0.1:5432/shellius?schema=public
+      REDIS_URL: redis://127.0.0.1:6379
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      # Throwaway per-run secrets; tests only need them to be present and valid.
+      - name: Generate test secrets
+        run: |
+          for v in JWT_SECRET JWT_REFRESH_SECRET SERVER_ENCRYPTION_KEY AGENT_SHARED_SECRET; do
+            echo "$v=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          done
+      - run: npm ci
+      - run: npx prisma generate
+      - run: npx prisma migrate deploy
+      - run: npm test
+
+  frontend:
+    name: Frontend (vitest + build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npx vitest run
+      - run: npm run build
+
+  tui:
+    name: CLI (go vet + test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tui/go.mod
+          cache-dependency-path: tui/go.sum
+      - run: go vet ./...
+      - run: go test ./...
