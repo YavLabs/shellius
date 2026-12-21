@@ -835,6 +835,8 @@ export async function review({ requestId, reviewerId, decision, approvedDuration
  *   username: string,
  *   expiresAt: Date,
  *   connectCommand: string,
+ *   hostKeyFingerprint: string|null,
+ *   hostKeyAlgorithm: string|null,
  * }>}
  */
 export async function generateSshCredentials({
@@ -1012,6 +1014,12 @@ export async function generateSshCredentials({
       username: primaryPrincipal,
       expiresAt: accessRequest.expiresAt,
       connectCommand,
+      // The host key Shellius pinned for this server (first web-terminal
+      // connect), so a native client can verify it is talking to the same
+      // machine: the CLI checks it and runs with StrictHostKeyChecking=yes.
+      // Null until the server has been pinned.
+      hostKeyFingerprint: server.hostKeyFingerprint || null,
+      hostKeyAlgorithm: server.hostKeyAlgorithm || null,
     };
 
     return result;

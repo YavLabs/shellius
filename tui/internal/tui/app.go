@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -878,7 +879,23 @@ func (m AppModel) execSSH(creds api.SshCreds, host api.Host) tea.Cmd {
 		closeSession = func() {}
 	}
 
-	sshCmd := sshpkg.BuildCommand(hostname, port, user, keyPath, certPath)
+	target := sshpkg.Target{
+		Host:               hostname,
+		Display:            displayHost,
+		Port:               port,
+		User:               user,
+		HostKeyFingerprint: creds.HostKeyFingerprint,
+		HostKeyAlgorithm:   creds.HostKeyAlgorithm,
+	}
+	if target.Display == "" {
+		target.Display = hostname
+	}
+	if err := sshpkg.PrepareTarget(&target, filepath.Dir(keyPath)); err != nil {
+		closeSession()
+		cleanup()
+		return func() tea.Msg { return appErrMsg{err: err} }
+	}
+	sshCmd := sshpkg.BuildTargetCommand(target, keyPath, certPath)
 
 	// Capture ssh's stderr in addition to letting it through to the terminal.
 	// Bubble Tea's alt-screen restore wipes whatever ssh printed before
@@ -955,6 +972,10 @@ func (m AppModel) execSFTP(creds api.SshCreds, host api.Host) tea.Cmd {
 		}
 	}
 	target := sshpkg.ResolveTarget(creds, host)
+	if err := sshpkg.PrepareTarget(&target, filepath.Dir(keyPath)); err != nil {
+		cleanup()
+		return func() tea.Msg { return appErrMsg{err: err} }
+	}
 	cmd := sshpkg.BuildSFTPCommand(target, keyPath, certPath)
 	stderrBuf := newBoundedBuffer(8 * 1024)
 	cmd.Stderr = io.MultiWriter(os.Stderr, stderrBuf)

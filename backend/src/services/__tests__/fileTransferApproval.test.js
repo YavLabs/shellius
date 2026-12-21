@@ -17,7 +17,8 @@ import { generateAccessToken } from '../../utils/jwt.js';
 import * as inviteService from '../inviteService.js';
 import { buildActions } from '../notify/chatDispatch.js';
 import { render as renderApprovalEmail } from '../../email/templates/accessRequestApprovalNeeded.js';
-import { submit, review, getAccessIntent, getAccessIntentsBulk, submittedChatFields } from '../accessRequestService.js';
+import { submit, review, getAccessIntent, getAccessIntentsBulk, submittedChatFields, generateSshCredentials } from '../accessRequestService.js';
+import { generateCaKeyPair } from '../caService.js';
 import {
   fileTransferSettingsFromSettings,
   getFileTransferSettings,
@@ -455,5 +456,79 @@ describe('chat / email / token-link approvals: upload only when chosen explicitl
       .send({ decision: 'approve', allowUpload: false });
     expect(r2.body.data.accessRequest.fileTransferMode).toBe('DOWNLOAD');
     await retire(b);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The CLI verifies the server's host key against the backend's pin (#7)
+// ---------------------------------------------------------------------------
+
+describe('ssh-credentials carry the pinned host key', () => {
+  let reachable = false;
+  let org;
+  let member;
+  let srv;
+
+  beforeAll(async () => {
+    reachable = await dbReachable();
+    if (!reachable) return;
+    org = await createTestOrg();
+    await generateCaKeyPair(org.id, 'test-ca');
+    const customer = await prisma.customer.create({ data: { orgId: org.id, name: 'HK Co', slug: `hk-${Date.now()}` } });
+    member = await createTestUser(org.id, { role: 'member', name: 'HK Member' });
+    srv = await prisma.server.create({
+      data: {
+        orgId: org.id,
+        customerId: customer.id,
+        hostname: 'hk.internal',
+        ipAddress: '10.66.0.1',
+        environment: 'dev',
+        protocol: 'ssh',
+        sshUser: 'ubuntu',
+        provisionStatus: 'provisioned',
+      },
+    });
+  });
+
+  afterAll(async () => {
+    if (!reachable || !org) return;
+    await prisma.auditLog.deleteMany({ where: { orgId: org.id } });
+    await prisma.accessRequest.updateMany({ where: { orgId: org.id }, data: { certificateId: null } });
+    await prisma.certificate.deleteMany({ where: { orgId: org.id } });
+    await prisma.accessRequest.deleteMany({ where: { orgId: org.id } });
+    await prisma.caKeyPair.deleteMany({ where: { orgId: org.id } });
+    await prisma.server.deleteMany({ where: { orgId: org.id } });
+    await prisma.customer.deleteMany({ where: { orgId: org.id } });
+    await cleanupOrg(org.id);
+  });
+
+  test('null before the server is pinned, the pin afterwards', async () => {
+    if (!reachable) return;
+    const ar = await prisma.accessRequest.create({
+      data: {
+        orgId: org.id,
+        requesterId: member.id,
+        serverId: srv.id,
+        reason: 'r',
+        requestedPrincipal: 'ubuntu',
+        requestedDuration: 3600,
+        protocol: 'SSH',
+        status: 'APPROVED',
+        approvedAt: new Date(),
+        expiresAt: new Date(Date.now() + 3600_000),
+      },
+    });
+    const before = await generateSshCredentials({ requestId: ar.id, callerId: member.id });
+    expect(before).toMatchObject({ hostKeyFingerprint: null, hostKeyAlgorithm: null });
+
+    await prisma.server.update({
+      where: { id: srv.id },
+      data: { hostKeyFingerprint: 'SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG', hostKeyAlgorithm: 'ssh-ed25519', hostKeyPinnedAt: new Date() },
+    });
+    const after = await generateSshCredentials({ requestId: ar.id, callerId: member.id });
+    expect(after).toMatchObject({
+      hostKeyFingerprint: 'SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG',
+      hostKeyAlgorithm: 'ssh-ed25519',
+    });
   });
 });

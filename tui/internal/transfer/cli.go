@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -208,6 +209,16 @@ func run(cfg *config.Config, tool string, opts Options, build func(Grant, string
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%swrite credentials: %v\n", prefix, err)
 		return 1
+	}
+	// Refuse a user/host that ssh could read as an option, and verify the
+	// server's host key against Shellius's pin (per-run known_hosts).
+	if err := sshpkg.PrepareTarget(&grant.Target, filepath.Dir(keyPath)); err != nil {
+		cleanup()
+		fmt.Fprintln(os.Stderr, prefix+err.Error())
+		return 1
+	}
+	if !grant.Target.HostKeyVerified {
+		logx.Infof("transfer: no pinned host key for %s; trusting it on first use for this run", grant.Target.Display)
 	}
 	cmd := build(grant, keyPath, certPath)
 	if grant.Creds.ExpiresAt != nil {

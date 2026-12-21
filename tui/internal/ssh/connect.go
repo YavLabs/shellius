@@ -2,65 +2,36 @@ package ssh
 
 import (
 	"fmt"
-	"os"
 	"os/exec"
 	"strconv"
 )
 
-// Connect launches an SSH subprocess using certificate-based authentication.
-// keyPath is the private key file and certPath is the signed certificate.
-// The subprocess inherits the terminal's Stdin, Stdout, and Stderr so the
-// user gets a full interactive session.
-//
-// This function is intended to be called via tea.ExecProcess so Bubble Tea
-// can hand off the terminal and resume after the session ends.
-func Connect(host string, port int, user, keyPath, certPath string) error {
-	portStr := strconv.Itoa(port)
-	if port == 0 {
-		portStr = "22"
-	}
-
-	args := []string{
-		"-i", keyPath,
-		"-o", "CertificateFile=" + certPath,
-		"-o", "StrictHostKeyChecking=no",
-		"-o", "UserKnownHostsFile=/dev/null",
-		"-o", "LogLevel=ERROR",
-		"-p", portStr,
-		user + "@" + host,
-	}
-
-	cmd := exec.Command("ssh", args...)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
-	return cmd.Run()
+// BuildTargetCommand returns an *exec.Cmd for an interactive ssh session to a
+// Target prepared with PrepareTarget: host-key checking against the per-run
+// known_hosts, and a `--` so the destination can never be read as an option.
+// The caller sets Stdin/Stdout/Stderr and runs it.
+func BuildTargetCommand(t Target, keyPath, certPath string) *exec.Cmd {
+	return exec.Command("ssh", SSHArgs(t, keyPath, certPath)...)
 }
 
-// BuildCommand returns an *exec.Cmd configured for SSH certificate auth.
-// The caller is responsible for setting Stdin/Stdout/Stderr and running it.
-func BuildCommand(host string, port int, user, keyPath, certPath string) *exec.Cmd {
-	portStr := strconv.Itoa(port)
+// SSHArgs returns the argument list BuildTargetCommand runs ssh with.
+func SSHArgs(t Target, keyPath, certPath string) []string {
+	port := t.Port
 	if port == 0 {
-		portStr = "22"
+		port = 22
 	}
-
-	// LogLevel is left at the default (INFO) so ssh actually emits a
-	// diagnostic message on connection failures. The TUI captures stderr
-	// via a tee writer in execSSH so the message survives Bubble Tea's
-	// alt-screen restore.
 	args := []string{
 		"-i", keyPath,
 		"-o", "CertificateFile=" + certPath,
-		"-o", "StrictHostKeyChecking=no",
-		"-o", "UserKnownHostsFile=/dev/null",
-		"-o", "ConnectTimeout=10",
-		"-p", portStr,
-		user + "@" + host,
 	}
-
-	return exec.Command("ssh", args...)
+	args = append(args, hostKeyOpts(t)...)
+	return append(args,
+		"-o", "ConnectTimeout=10",
+		"-p", strconv.Itoa(port),
+		"--",
+		// ssh takes a bare IPv6 literal (no brackets, unlike sftp/scp).
+		t.User+"@"+t.Host,
+	)
 }
 
 // ValidateSSHAvailable checks that the ssh binary is accessible on PATH.

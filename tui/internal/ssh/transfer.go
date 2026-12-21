@@ -17,6 +17,14 @@ type Target struct {
 	Display string
 	Port    int
 	User    string
+
+	// HostKeyFingerprint / HostKeyAlgorithm are the backend's pin for the
+	// server ("SHA256:…", e.g. "ssh-ed25519"), empty when it has none.
+	HostKeyFingerprint string
+	HostKeyAlgorithm   string
+	// KnownHostsFile and HostKeyVerified are set by PrepareHostKeys.
+	KnownHostsFile  string
+	HostKeyVerified bool
 }
 
 // ResolveTarget picks the address, port and user for a native client from the
@@ -26,7 +34,14 @@ type Target struct {
 // it does for `ssh`: the user's local DNS may resolve the display name to a
 // machine that does not trust the Shellius CA.
 func ResolveTarget(creds api.SshCreds, host api.Host) Target {
-	t := Target{Host: creds.Address, Display: creds.Hostname, Port: creds.Port, User: creds.Username}
+	t := Target{
+		Host:               creds.Address,
+		Display:            creds.Hostname,
+		Port:               creds.Port,
+		User:               creds.Username,
+		HostKeyFingerprint: creds.HostKeyFingerprint,
+		HostKeyAlgorithm:   creds.HostKeyAlgorithm,
+	}
 	if t.Host == "" {
 		t.Host = creds.Hostname
 	}
@@ -76,29 +91,31 @@ func RemoteSpec(user, host string, path *string) string {
 	return s
 }
 
-// commonOpts are the options shared by sftp and scp. They match BuildCommand
-// so the three clients behave the same: certificate auth with the issued key,
-// no host-key prompt (Shellius hosts are short-lived, often re-imaged, and the
-// cert — not the host key — is what Shellius vouches for), and a bounded
-// connect so a host behind a VPN the user is not on fails fast.
-func commonOpts(port int, keyPath, certPath string) []string {
+// commonOpts are the options shared by sftp and scp: certificate auth with
+// the issued key, host-key checking against the per-run known_hosts written
+// by PrepareHostKeys (StrictHostKeyChecking=yes when Shellius has a pin,
+// accept-new otherwise — see hostkey.go), and a bounded connect so a host
+// behind a VPN the user is not on fails fast.
+func commonOpts(t Target, keyPath, certPath string) []string {
+	port := t.Port
 	if port == 0 {
 		port = 22
 	}
-	return []string{
+	opts := []string{
 		"-i", keyPath,
 		"-o", "CertificateFile=" + certPath,
-		"-o", "StrictHostKeyChecking=no",
-		"-o", "UserKnownHostsFile=/dev/null",
+	}
+	opts = append(opts, hostKeyOpts(t)...)
+	return append(opts,
 		"-o", "ConnectTimeout=10",
 		// sftp and scp both spell the port flag -P (ssh uses -p).
 		"-P", strconv.Itoa(port),
-	}
+	)
 }
 
 // SFTPArgs returns the argument list for an interactive sftp session.
 func SFTPArgs(t Target, keyPath, certPath string) []string {
-	return append(commonOpts(t.Port, keyPath, certPath), RemoteSpec(t.User, t.Host, nil))
+	return append(commonOpts(t, keyPath, certPath), RemoteSpec(t.User, t.Host, nil))
 }
 
 // SCPArgs returns the argument list for scp. operands are the source and
@@ -110,7 +127,7 @@ func SCPArgs(t Target, keyPath, certPath string, recursive bool, operands ...str
 	if recursive {
 		args = append(args, "-r")
 	}
-	args = append(args, commonOpts(t.Port, keyPath, certPath)...)
+	args = append(args, commonOpts(t, keyPath, certPath)...)
 	args = append(args, "--")
 	return append(args, operands...)
 }

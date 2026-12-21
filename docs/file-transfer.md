@@ -154,6 +154,14 @@ shellius sftp web-01 --reason "collect logs for INC-1234" --duration 30m --uploa
 - The CLI fetches fresh short-lived credentials, writes them to a private temp
   folder, runs OpenSSH's `sftp` or `scp`, and deletes the folder when the
   command exits, including after Ctrl-C.
+- The server's host key is checked. When Shellius has pinned the server's key
+  (it does on the first web-terminal connection), the CLI reads the key the
+  server presents, refuses to continue if its fingerprint is not the pinned
+  one, and runs the client with `StrictHostKeyChecking=yes` against a
+  known_hosts file in the temp folder. A server with no pin yet is trusted on
+  first use for that one run. Your own `~/.ssh/known_hosts` is never read or
+  written. If a server was rebuilt, an admin resets its pinned host key in
+  Shellius. SSH and sftp launched from the TUI work the same way.
 - In the TUI, press `f` on a host in `/servers` to open sftp to it.
 - `shellius doctor` checks that `ssh`, `sftp` and `scp` are installed.
 

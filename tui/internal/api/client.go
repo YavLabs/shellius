@@ -114,6 +114,11 @@ type SshCreds struct {
 	Username       string     `json:"username"`
 	ExpiresAt      *time.Time `json:"expiresAt,omitempty"`
 	ConnectCommand string     `json:"connectCommand"`
+	// HostKeyFingerprint ("SHA256:…") and HostKeyAlgorithm are the host key
+	// Shellius pinned for the server, empty when it has none yet. The CLI
+	// verifies the server against them before launching ssh/sftp/scp.
+	HostKeyFingerprint string `json:"hostKeyFingerprint,omitempty"`
+	HostKeyAlgorithm   string `json:"hostKeyAlgorithm,omitempty"`
 }
 
 // ConnectResult is returned by POST /api/access-requests/:id/connect.
