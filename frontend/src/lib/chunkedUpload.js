@@ -355,8 +355,10 @@ export function createChunkedUpload({
           setState('completing');
           continue;
         }
-        if (isRetryableError(err) && round < maxAttempts) {
-          await sleep(backoffDelay(round, { baseMs: baseDelayMs, maxMs: maxDelayMs, random }));
+        // UPLOAD_COMPLETING: an earlier complete (e.g. one whose response was
+        // lost) is still running on the server; wait for it like a 429.
+        if ((isRetryableError(err) || codeOf(err) === 'UPLOAD_COMPLETING') && round < maxAttempts) {
+          await sleep(retryAfterMs(err) ?? backoffDelay(round, { baseMs: baseDelayMs, maxMs: maxDelayMs, random }));
           if (gen !== generation) return;
           continue;
         }
