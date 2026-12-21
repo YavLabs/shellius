@@ -56,6 +56,9 @@ type AppModel struct {
 	myRequests    myRequestsModel
 	palette       paletteModel
 	selectedHost  api.Host
+	// transferMode is set when the access flow was started with f (file
+	// transfer): the approved grant opens sftp instead of ssh.
+	transferMode bool
 	errMsg        string
 	toastMsg      string
 	width         int
@@ -333,6 +336,8 @@ func (m AppModel) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case sshConnectMsg:
 		return m, m.execSSH(msg.creds, msg.host)
+	case sftpConnectMsg:
+		return m, m.execSFTP(msg.creds, msg.host)
 	case sshExitedMsg:
 		// SSH session has ended cleanly. Route the user back to the
 		// active-access view (their "home" screen) and refresh it so any
@@ -474,7 +479,17 @@ func (m AppModel) updateActiveAccess(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m AppModel) updateHostList(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case hostTransferMsg:
+		m.selectedHost = msg.host
+		m.transferMode = true
+		m.prevView = m.currentView
+		m.currentView = viewAccessRequest
+		m.accessRequest = NewAccessRequestModel(m.client, msg.host).WithPrefill(RequestPrefill{SSHOnly: true})
+		m.accessRequest, _ = m.accessRequest.Update(tea.WindowSizeMsg{Width: m.width, Height: m.height})
+		return m, m.accessRequest.Init()
+
 	case hostSelectedMsg:
+		m.transferMode = false
 		// Phase 2: ALWAYS route through the intent/form path regardless of
 		// environment. connectDirect has been removed. The form handles the
 		// case where hasActiveAccess is true (auto-skip) or hasPendingRequest
@@ -512,6 +527,24 @@ func (m AppModel) updateAccessRequest(msg tea.Msg) (tea.Model, tea.Cmd) {
 		reqID := msg.requestID
 		client := m.client
 		host := m.selectedHost
+		if m.transferMode {
+			m.transferMode = false
+			if strings.EqualFold(msg.protocol, "RDP") {
+				return m, func() tea.Msg {
+					return appErrMsg{err: errors.New("file transfer needs SSH access; your access to this server is RDP. Use the RDP client's drive redirection instead")}
+				}
+			}
+			return m, func() tea.Msg {
+				creds, err := client.GetSshCredentials(reqID)
+				if err != nil {
+					if isKeyDownloadDisabled(err) {
+						return webTerminalFallback(client, reqID, err)
+					}
+					return appErrMsg{err: fmt.Errorf("get SSH credentials: %w", err)}
+				}
+				return sftpConnectMsg{creds: creds, host: host}
+			}
+		}
 		if strings.EqualFold(msg.protocol, "RDP") {
 			return m, m.connectRDP(reqID, serverDisplayName(host))
 		}
@@ -904,6 +937,41 @@ func (m AppModel) execSSH(creds api.SshCreds, host api.Host) tea.Cmd {
 	})
 }
 
+// sftpConnectMsg carries credentials for an interactive sftp session.
+type sftpConnectMsg struct {
+	creds api.SshCreds
+	host  api.Host
+}
+
+// execSFTP writes temp credentials and hands the terminal to sftp, the same
+// way execSSH does for ssh. Bubble Tea ignores SIGINT while the terminal is
+// released, so Ctrl-C reaches sftp (which uses it to abort a transfer) and
+// the temp files are always removed when sftp exits.
+func (m AppModel) execSFTP(creds api.SshCreds, host api.Host) tea.Cmd {
+	keyPath, certPath, cleanup, err := sshpkg.WriteTempCreds(creds)
+	if err != nil {
+		return func() tea.Msg {
+			return appErrMsg{err: fmt.Errorf("write SSH credentials: %w", err)}
+		}
+	}
+	target := sshpkg.ResolveTarget(creds, host)
+	cmd := sshpkg.BuildSFTPCommand(target, keyPath, certPath)
+	stderrBuf := newBoundedBuffer(8 * 1024)
+	cmd.Stderr = io.MultiWriter(os.Stderr, stderrBuf)
+
+	logx.Infof("app: launching sftp: host=%s port=%d user=%s", target.Host, target.Port, target.User)
+
+	return tea.ExecProcess(cmd, func(err error) tea.Msg {
+		cleanup()
+		if err != nil {
+			captured := strings.TrimSpace(stderrBuf.String())
+			logx.Warnf("app: sftp exited with error: %v; captured stderr: %s", err, captured)
+			return appErrMsg{err: fmt.Errorf("sftp to %s failed (%v):\n%s", target.Display, err, captured)}
+		}
+		return sshExitedMsg{}
+	})
+}
+
 // sshExitedMsg signals that an SSH session ended (success or normal exit).
 // The root Update handles it by returning the user to viewActiveAccess and
 // triggering a refresh of the active-access list.
@@ -1055,9 +1123,9 @@ func (m AppModel) renderFooter() string {
 		hints = "↑↓ navigate · enter connect · / palette · ? help · q quit"
 	case viewHostList:
 		if canRequest {
-			hints = "↑↓ navigate · enter request · esc back · r refresh · / palette"
+			hints = "↑↓ navigate · enter request · f sftp · esc back · r refresh · / palette"
 		} else {
-			hints = "↑↓ navigate · esc back · r refresh · / palette"
+			hints = "↑↓ navigate · f sftp · esc back · r refresh · / palette"
 		}
 	case viewAccessRequest:
 		hints = "Tab/Shift+Tab navigate · Enter submit · Esc back"
@@ -1147,6 +1215,7 @@ func (m AppModel) renderHelp() string {
 		{key: "g", desc: "jump to top"},
 		{key: "G", desc: "jump to bottom"},
 		{key: "enter", desc: "connect / submit"},
+		{key: "f", desc: "open sftp to the selected host (host list)"},
 		{key: "esc", desc: "back / cancel"},
 		{key: "", desc: ""},
 		{key: "Global", hdr: true},
@@ -1313,6 +1382,9 @@ func Run(cfg *config.Config) error {
 	if err := sshpkg.ValidateSSHAvailable(); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: %v\n", err)
 	}
+
+	// Whatever ends the program, no temp key outlives it.
+	defer sshpkg.CleanupAll()
 
 	model := NewApp(cfg)
 	p := tea.NewProgram(model, tea.WithAltScreen())

@@ -1170,3 +1170,54 @@ func TestStartWebTerminalCarriesTheProtocol(t *testing.T) {
 		t.Fatalf("url = %q", res.URL)
 	}
 }
+
+func TestAccessIntentCarriesTheFileTransferPolicy(t *testing.T) {
+	c, done := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeEnvelope(w, map[string]interface{}{"fileTransfer": "UPLOAD_ON_REQUEST", "protocol": "SSH"})
+	}))
+	defer done()
+	intent, err := c.GetAccessIntent("srv-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if intent.FileTransfer != FileTransferUploadOnRequest || !intent.OffersUpload() {
+		t.Fatalf("intent = %+v", intent)
+	}
+	for policy, offers := range map[string]bool{"": false, "DISABLED": false, "DOWNLOAD_ONLY": false, "FULL": true} {
+		if (AccessIntent{FileTransfer: policy}).OffersUpload() != offers {
+			t.Errorf("OffersUpload(%q) != %v", policy, offers)
+		}
+	}
+}
+
+func TestSubmitAccessRequestSendsFileUploadRequestedOnlyWhenAsked(t *testing.T) {
+	var bodies []map[string]interface{}
+	c, done := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b map[string]interface{}
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		bodies = append(bodies, b)
+		writeEnvelope(w, map[string]interface{}{"accessRequest": map[string]interface{}{
+			"id": "ar-1", "status": "PENDING", "fileUploadRequested": b["fileUploadRequested"] == true,
+		}})
+	}))
+	defer done()
+
+	if _, err := c.SubmitAccessRequest("srv-1", "a long enough reason", 3600, "ubuntu", ""); err != nil {
+		t.Fatal(err)
+	}
+	req, err := c.SubmitAccessRequestWithOptions(SubmitRequest{
+		ServerID: "srv-1", Reason: "a long enough reason", DurationSec: 3600, Principal: "ubuntu", FileUploadRequested: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, present := bodies[0]["fileUploadRequested"]; present {
+		t.Fatalf("legacy submit sent fileUploadRequested: %v", bodies[0])
+	}
+	if bodies[0]["protocol"] != "SSH" || bodies[1]["protocol"] != "SSH" {
+		t.Fatalf("protocol default lost: %v / %v", bodies[0], bodies[1])
+	}
+	if bodies[1]["fileUploadRequested"] != true || !req.FileUploadRequested {
+		t.Fatalf("upload not sent/decoded: %v / %+v", bodies[1], req)
+	}
+}
