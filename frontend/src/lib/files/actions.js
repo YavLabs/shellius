@@ -102,8 +102,8 @@ export function contextMenuModel(scope, ctx) {
   const item = (id, label, extra = {}) => ({ id, label, ...st(id), ...extra });
   if (scope === 'background') {
     return [
-      [item('newFolder', 'New folder', { shortcut: 'Shift+N' }), item('upload', 'Upload files'), item('uploadFolder', 'Upload folder')],
-      [item('refresh', 'Refresh', { shortcut: 'R' })],
+      [item('newFolder', 'New folder'), item('upload', 'Upload files'), item('uploadFolder', 'Upload folder')],
+      [item('refresh', 'Refresh')],
     ];
   }
   const entries = ctx.entries || [];
@@ -120,10 +120,10 @@ export function contextMenuModel(scope, ctx) {
     [...open, ...download],
     [
       item('rename', 'Rename', { shortcut: 'F2' }),
-      item('move', 'Move to…', { shortcut: 'M' }),
+      item('move', 'Move to…'),
       item('copyPath', 'Copy path'),
     ],
-    [item('details', 'Details', { shortcut: 'I' })],
+    [item('details', 'Details')],
     [item('delete', entries.length > 1 ? `Delete ${entries.length} items` : 'Delete', { shortcut: 'Del', destructive: true })],
   ].filter((g) => g.length > 0);
 }

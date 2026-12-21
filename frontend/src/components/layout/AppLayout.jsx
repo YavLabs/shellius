@@ -21,6 +21,8 @@ import { CommandPaletteProvider } from '@/context/CommandPaletteContext';
 import { PageActionsProvider } from '@/context/PageActionsContext';
 import { QuickConnectProvider } from '@/context/QuickConnectContext';
 import { TerminalWorkspaceProvider } from '@/context/TerminalWorkspaceContext';
+import { FilesUploadsProvider } from '@/context/FilesUploadsContext';
+import FilesUploadTray from '@/components/files/FilesUploadTray';
 import useKeyboardShortcuts from '@/hooks/useKeyboardShortcuts';
 import useDocumentTitle from '@/hooks/useDocumentTitle';
 import { useAuth } from '@/context/AuthContext';
@@ -56,7 +58,9 @@ function AppLayout() {
   // flex-1 min-h-0 xterm pane) — no page scroll, so they need the
   // non-scrolling, min-h-0-constrained `main` too (see the min-h-0 comment
   // below for why this matters).
-  const isTerminalsRoute = location.pathname === '/terminals' || location.pathname === '/terminal';
+  // The Files page (/files) is laid out the same way (rail + panes own the height).
+  const isTerminalsRoute =
+    location.pathname === '/terminals' || location.pathname === '/terminal' || location.pathname === '/files';
   // Keyed by user: a different sign-in gets a fresh workspace (own tabs, own storage).
   const { user } = useAuth();
   // Phones: bottom navigation, except on the full-screen terminal and while
@@ -72,6 +76,8 @@ function AppLayout() {
     // itself, not just of its children.
     <TerminalWorkspaceProvider key={user?.id || 'anon'}>
       <QuickConnectProvider>
+        {/* Files page uploads live above the outlet so they survive navigation. */}
+        <FilesUploadsProvider>
         <CommandPaletteProvider>
         <PageActionsProvider>
           <GlobalShortcuts />
@@ -122,8 +128,10 @@ function AppLayout() {
           {/* Mounted once so ⌘K / Ctrl+K / "/" work from any authenticated page */}
           <CommandPalette />
           <ShortcutsDialog open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+          <FilesUploadTray />
         </PageActionsProvider>
         </CommandPaletteProvider>
+        </FilesUploadsProvider>
       </QuickConnectProvider>
     </TerminalWorkspaceProvider>
   );
