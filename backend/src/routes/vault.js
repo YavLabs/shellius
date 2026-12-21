@@ -10,6 +10,7 @@ import Joi from 'joi';
 import asyncHandler from '../utils/asyncHandler.js';
 import ApiError from '../utils/ApiError.js';
 import authenticate from '../middleware/auth.js';
+import { denyApiTokens } from '../middleware/apiTokenAuth.js';
 import tenant from '../middleware/tenant.js';
 import { requirePermission } from '../middleware/rbac.js';
 import { userRateLimiter } from '../middleware/rateLimiter.js';
@@ -24,7 +25,7 @@ const validate = (schema) => (req, res, next) => {
   next();
 };
 
-router.use(authenticate, tenant);
+router.use(authenticate, denyApiTokens, tenant);
 
 const actorOf = (req) => ({ id: req.user.userId, role: req.user.role, permissions: req.user.permissions });
 

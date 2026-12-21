@@ -19,8 +19,14 @@ import asyncHandler from '../utils/asyncHandler.js';
 import ApiError from '../utils/ApiError.js';
 import * as sftpService from '../services/sftpService.js';
 import { userRateLimiter } from '../middleware/rateLimiter.js';
+import { denyApiTokens } from '../middleware/apiTokenAuth.js';
 
 const router = express.Router();
+
+// Interactive sessions belong to people (and the parent router already
+// refuses tokens): never let an API token list, change or mint download
+// tickets for a live session's files, whatever path spelling got it here.
+router.use(denyApiTokens);
 
 // Listing and stat are not audited (too chatty to be useful) — rate limited
 // instead, so the API can't be used to crawl a filesystem at full speed.

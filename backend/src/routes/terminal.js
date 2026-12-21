@@ -17,6 +17,7 @@ import Joi from 'joi';
 import asyncHandler from '../utils/asyncHandler.js';
 import ApiError from '../utils/ApiError.js';
 import authenticate from '../middleware/auth.js';
+import { denyApiTokens } from '../middleware/apiTokenAuth.js';
 import tenant from '../middleware/tenant.js';
 import audit from '../middleware/audit.js';
 import prisma from '../config/db.js';
@@ -31,7 +32,7 @@ import filesRouter from './terminalFiles.js';
 
 const router = express.Router();
 
-router.use(authenticate, tenant);
+router.use(authenticate, denyApiTokens, tenant);
 
 const wsTicketLimiter = userRateLimiter({ keyPrefix: 'rl:ws-ticket', windowSeconds: 60, max: 30 });
 

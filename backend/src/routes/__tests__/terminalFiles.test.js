@@ -23,6 +23,7 @@ import terminalRouter from '../terminal.js';
 import fileDownloadRouter from '../fileDownload.js';
 import errorHandler from '../../middleware/errorHandler.js';
 import { generateAccessToken } from '../../utils/jwt.js';
+import { generateApiToken } from '../../utils/apiToken.js';
 import * as hub from '../../services/terminalHub.js';
 import * as sessionService from '../../services/sessionService.js';
 import * as sftpService from '../../services/sftpService.js';
@@ -156,6 +157,31 @@ describe('ownership and mode enforcement', () => {
     const missing = await auth(request(app).get('/api/terminal/sessions/nope/files'));
     expect(missing.status).toBe(404);
     expect(missing.body.error.code).toBe('SESSION_NOT_FOUND');
+  });
+
+  live('an API token never reaches the Files API, in any path spelling', async () => {
+    const s = await openSession('FULL');
+    await fsp.writeFile(s.local(`${HOME}/t.txt`), 'token');
+    const { token, hash, prefix } = generateApiToken('personal');
+    await prisma.apiToken.create({
+      data: { orgId: org.id, userId: user.id, kind: 'personal', name: 'ft test', tokenHash: hash, tokenPrefix: prefix, scopes: [], expiresAt: new Date(Date.now() + 3600_000) },
+    });
+    const id = s.id;
+    const probes = [
+      request(app).get(`/api/terminal/sessions/${id}/files`),
+      request(app).get(`/api/Terminal/sessions/${id}/files`),
+      request(app).get(`/api/TERMINAL/sessions/${id}/files/stat`).query({ path: 't.txt' }),
+      request(app).post(`/api/Terminal/sessions/${id}/files/download-ticket`).send({ path: 't.txt' }),
+      request(app).post(`/api/terminal//sessions/${id}/files/mkdir`).send({ path: 'd' }),
+      request(app).post(`/api/Terminal/ws-ticket`).send({}),
+    ];
+    for (const probe of probes) {
+      const res = await auth(probe, token);
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('TOKEN_NOT_ALLOWED_HERE');
+    }
+    expect(fs.existsSync(s.local(`${HOME}/d`))).toBe(false);
+    await prisma.apiToken.deleteMany({ where: { orgId: org.id } });
   });
 
   live('NONE: nothing works, not even listing', async () => {
