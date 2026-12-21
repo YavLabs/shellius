@@ -56,6 +56,7 @@ import vaultRouter from './routes/vault.js';
 import postureRouter from './routes/posture.js';
 import updatesRouter from './routes/updates.js';
 import updateHelperRouter from './routes/updateHelper.js';
+import fileDownloadRouter from './routes/fileDownload.js';
 import errorHandler from './middleware/errorHandler.js';
 import { startAllJobs } from './jobs/index.js';
 
@@ -115,6 +116,10 @@ app.use((req, res, next) => {
 });
 
 app.use('/api', healthRouter);
+// Files panel downloads (2.2.0). Authenticated by its single-purpose ticket,
+// not a session — see routes/fileDownload.js. No router mounted above
+// carries an auth chain, so this one must stay outside them all.
+app.use('/api/file-download', fileDownloadRouter);
 app.use('/api', metricsRouter);
 app.use('/api/auth', authRouter);
 app.use('/api/auth/sso', ssoRouter);

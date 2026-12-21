@@ -26,6 +26,8 @@ import * as wsTicketService from '../services/wsTicketService.js';
 import * as recoveryService from '../services/terminalRecoveryService.js';
 import * as sessionService from '../services/sessionService.js';
 import { userRateLimiter } from '../middleware/rateLimiter.js';
+import * as sftpService from '../services/sftpService.js';
+import filesRouter from './terminalFiles.js';
 
 const router = express.Router();
 
@@ -83,7 +85,7 @@ function mapHubError(err) {
 router.get(
   '/sessions',
   asyncHandler(async (req, res) => {
-    const sessions = hub.list(req.user.userId, req.orgId);
+    const sessions = await sftpService.decorateSessions(req.orgId, hub.list(req.user.userId, req.orgId));
     res.json({ success: true, data: { sessions } });
   })
 );
@@ -241,5 +243,8 @@ router.post(
     res.json({ success: true, data: { session } });
   })
 );
+
+// Files panel (2.2.0): /sessions/:id/files… — see routes/terminalFiles.js.
+router.use(filesRouter);
 
 export default router;
