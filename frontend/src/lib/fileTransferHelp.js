@@ -22,14 +22,25 @@ function hostArg(host) {
 }
 
 /**
+ * POSIX shell quoting for a value pasted into a terminal: left alone when it
+ * is plainly safe, otherwise single-quoted (with ' written as '\''), so a
+ * username or host can never run anything or split into extra arguments.
+ */
+export function shellQuote(value) {
+  const v = String(value ?? '');
+  if (v !== '' && /^[A-Za-z0-9_.@%+=,:/[\]-]+$/.test(v)) return v;
+  return `'${v.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
  * Copy-ready sftp / scp commands. sftp and scp spell the port flag -P
- * (capital), unlike ssh's -p.
+ * (capital), unlike ssh's -p. The user@host part is shell-quoted.
  *
  * @param {{ username: string, host: string, port?: number }} target
  */
 export function transferCommands({ username, host, port }) {
-  const p = port || 22;
-  const remote = `${username}@${hostArg(host)}`;
+  const p = Number.isInteger(Number(port)) && Number(port) > 0 ? Number(port) : 22;
+  const remote = shellQuote(`${username}@${hostArg(String(host ?? ''))}`);
   return {
     sftp: `sftp ${AUTH_OPTS} -P ${p} ${remote}`,
     scpDownload: `scp ${AUTH_OPTS} -P ${p} ${remote}:/path/to/file .`,

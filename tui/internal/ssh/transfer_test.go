@@ -33,8 +33,9 @@ func TestSFTPArgsUseCapitalPAndTheCertificate(t *testing.T) {
 	want := []string{
 		"-i", "/tmp/k/id",
 		"-o", "CertificateFile=/tmp/k/id-cert.pub",
-		"-o", "StrictHostKeyChecking=no",
-		"-o", "UserKnownHostsFile=/dev/null",
+		// Not prepared: never prompt, never touch the user's known_hosts.
+		"-o", "StrictHostKeyChecking=accept-new",
+		"-o", "UserKnownHostsFile=" + os.DevNull,
 		"-o", "ConnectTimeout=10",
 		"-P", "2222",
 		"ubuntu@10.0.0.5",

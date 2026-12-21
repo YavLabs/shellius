@@ -26,8 +26,9 @@ function ApprovalCard({ request, onRefresh }) {
 
   const uploadRequested = !!request.fileUploadRequested;
 
-  // opts.allowUpload === false → "Approve without upload" (contract §3: the
-  // backend only honours it for UPLOAD_ON_REQUEST policies).
+  // With upload requested the choice is always explicit: "Approve with
+  // upload" sends allowUpload:true, "Approve without upload" false (contract
+  // §3: the backend only honours it for UPLOAD_ON_REQUEST policies).
   const handleDecision = async (decision, opts = {}) => {
     setError('');
     if (decision === 'deny' && !deniedReason.trim()) {
@@ -40,8 +41,8 @@ function ApprovalCard({ request, onRefresh }) {
       if (decision === 'approve' && approvedDuration) {
         body.approvedDuration = Number(approvedDuration) * 60; // convert minutes to seconds
       }
-      if (decision === 'approve' && opts.allowUpload === false) {
-        body.allowUpload = false;
+      if (decision === 'approve' && uploadRequested) {
+        body.allowUpload = opts.allowUpload === true;
       }
       if (decision === 'deny') {
         body.deniedReason = deniedReason.trim();
@@ -82,7 +83,7 @@ function ApprovalCard({ request, onRefresh }) {
         )}
         <div className="flex flex-wrap gap-2">
           <button
-            onClick={() => handleDecision('approve')}
+            onClick={() => handleDecision('approve', { allowUpload: true })}
             disabled={submitting}
             className="flex items-center gap-2 rounded-md bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
           >

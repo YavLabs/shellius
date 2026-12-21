@@ -59,14 +59,21 @@ bar:
 - The file is written as `.<name>.shellius-part-<id>` next to the target and
   renamed into place only when every chunk has arrived, so a failed upload
   never leaves a half-written file under the real name. Abandoned part files
-  are removed when the upload is cancelled or the session ends.
+  are removed when the upload is cancelled or the session ends; any left
+  over (for example after a restart) are removed, and audited, the next time
+  someone with upload rights lists the folder, once they are a day old.
+- Each chunk is streamed to the server as it arrives and checked against
+  its hash; a chunk that doesn't match is simply sent again. Once a chunk
+  has arrived, it can't be replaced with different content.
 - The audit record carries a manifest hash: SHA-256 over the ordered chunk
   hashes.
 
 Downloads are streamed, so they are not affected by the 100 MB limit.
 
 The default maximum file size is 10 GB (see [Organization settings](#organization-settings)).
-Each terminal session allows three transfers at a time.
+Each terminal session allows three transfers at a time (preparing a folder
+zip counts as one). A download link works only for the browser that first
+used it (same address) and only while the session lives.
 
 ## Download-only by default, upload by policy or request
 
@@ -87,10 +94,12 @@ access request form shows **I need to upload files**. Under `FULL` the box is
 shown ticked and disabled ("upload is allowed by policy"). From the CLI, pass
 `--upload`, or press `ctrl+t` on the request form.
 
-**Approving.** Approvers see an **Upload requested** badge and can choose
-**Approve without upload**. A request that is auto-approved by an
-`UPLOAD_ON_REQUEST` policy gets upload if it asked for it. Approval by email
-link or chat approves upload as requested.
+**Approving.** Approvers see an **Upload requested** badge and choose
+**Approve with upload** or **Approve without upload**. A request that is
+auto-approved by an `UPLOAD_ON_REQUEST` policy gets upload if it asked for it.
+The approval email and the chat message say when upload was requested;
+approving from the email link's page or a chat button grants download only
+unless the approver presses **Approve with upload**.
 
 The resulting mode (`NONE`, `DOWNLOAD` or `FULL`) is fixed on the request at
 approval time and enforced by the API on every file call. The UI only hides
@@ -145,6 +154,14 @@ shellius sftp web-01 --reason "collect logs for INC-1234" --duration 30m --uploa
 - The CLI fetches fresh short-lived credentials, writes them to a private temp
   folder, runs OpenSSH's `sftp` or `scp`, and deletes the folder when the
   command exits, including after Ctrl-C.
+- The server's host key is checked. When Shellius has pinned the server's key
+  (it does on the first web-terminal connection), the CLI reads the key the
+  server presents, refuses to continue if its fingerprint is not the pinned
+  one, and runs the client with `StrictHostKeyChecking=yes` against a
+  known_hosts file in the temp folder. A server with no pin yet is trusted on
+  first use for that one run. Your own `~/.ssh/known_hosts` is never read or
+  written. If a server was rebuilt, an admin resets its pinned host key in
+  Shellius. SSH and sftp launched from the TUI work the same way.
 - In the TUI, press `f` on a host in `/servers` to open sftp to it.
 - `shellius doctor` checks that `ssh`, `sftp` and `scp` are installed.
 
@@ -197,17 +214,19 @@ the terminal session id:
 
 | Action | When |
 |---|---|
-| `session.file.download` | A file download (once per download link, the first time it is used) |
+| `session.file.download` | A file download (each whole download, plus the first resumed part of a download link) |
 | `session.file.download_zip` | A folder downloaded as zip (with file count and total bytes) |
 | `session.file.upload` | An upload completed (with size and manifest hash) |
 | `session.file.mkdir` | A folder created |
 | `session.file.rename` | A rename (`from` and `to`) |
 | `session.file.delete` | A delete |
-| `<action>.denied` | Any of the above refused: mode, size limit, hash mismatch |
+| `<action>.denied` | Any of the above refused: mode, size limit, hash mismatch, or by the server itself (permission denied, name taken, folder not empty) |
 
 Metadata includes the server, path, size, duration and, for partial
 downloads, the byte range. File contents are never logged. Listing folders is
-rate limited but not audited.
+rate limited but not audited; changes, uploads and download links are rate
+limited too. Automatic removal of a stale part file is logged as
+`session.file.delete` with reason `STALE_PART_FILE`.
 
 Completed transfers also appear on the session in **Sessions**, and as markers
 in the SSH recording, so replay shows when each transfer happened.

@@ -284,6 +284,43 @@ describe('createChunkedUpload', () => {
     expect(sleeps).toHaveLength(2);
   });
 
+  it('retries a CHUNK_IN_PROGRESS 429 for the same chunk, honouring Retry-After', async () => {
+    const { upload, server, sleeps } = setup({
+      hooks: {
+        beforeChunk: (i, attempt) => {
+          if (i === 1 && attempt === 1) {
+            const e = httpError(429, 'CHUNK_IN_PROGRESS');
+            e.response.headers['retry-after'] = '1';
+            throw e;
+          }
+        },
+      },
+    });
+    const res = await upload.start();
+    expect(res.status).toBe('done');
+    expect(server.attempts.get(1)).toBe(2);
+    expect(sleeps).toEqual([1000]);
+  });
+
+  it('waits out UPLOAD_COMPLETING on complete instead of failing', async () => {
+    const { upload, server, sleeps } = setup({
+      hooks: {
+        complete: (n) => {
+          if (n === 1) {
+            const e = httpError(409, 'UPLOAD_COMPLETING');
+            e.response.headers['retry-after'] = '1';
+            throw e;
+          }
+          return null;
+        },
+      },
+    });
+    const res = await upload.start();
+    expect(res.status).toBe('done');
+    expect(server.calls.complete).toBe(2);
+    expect(sleeps).toEqual([1000]);
+  });
+
   it('gives up after 5 attempts', async () => {
     const { upload, server } = setup({
       hooks: { beforeChunk: (i) => {

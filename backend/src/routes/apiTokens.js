@@ -15,6 +15,7 @@ import Joi from 'joi';
 import asyncHandler from '../utils/asyncHandler.js';
 import ApiError from '../utils/ApiError.js';
 import authenticate from '../middleware/auth.js';
+import { denyApiTokens } from '../middleware/apiTokenAuth.js';
 import tenant from '../middleware/tenant.js';
 import { requirePermission } from '../middleware/rbac.js';
 import { userRateLimiter } from '../middleware/rateLimiter.js';
@@ -23,7 +24,7 @@ import * as apiTokenService from '../services/apiTokenService.js';
 
 const router = express.Router();
 
-router.use(authenticate, tenant, requirePermission('tokens.personal'));
+router.use(authenticate, denyApiTokens, tenant, requirePermission('tokens.personal'));
 
 const createSchema = Joi.object({
   name: Joi.string().trim().min(1).max(100).required(),

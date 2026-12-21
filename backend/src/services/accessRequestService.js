@@ -72,6 +72,26 @@ function formatDurationLabel(seconds) {
  * Best-effort: email every approver a one-click (token → confirm page) approval
  * link. Never throws — email failures must not block request submission.
  */
+/**
+ * Shown wherever an approval can be made without the web review UI's
+ * explicit with/without-upload choice (chat, email): those approvals grant
+ * download only unless the approver picks "Approve with upload".
+ */
+export const UPLOAD_REQUESTED_NOTE =
+  'Yes. Approve grants download only; choose "Approve with upload" to allow upload (a Full file-transfer policy always allows it).';
+
+/** The fields of the "new access request" chat message. */
+export function submittedChatFields({ requester, server, requestedPrincipal, reason, fileUploadRequested }) {
+  return [
+    { label: 'Requester', value: requester.name },
+    { label: 'Server', value: server.displayName || server.hostname },
+    { label: 'Environment', value: server.environment },
+    { label: 'Login as', value: requestedPrincipal },
+    { label: 'Reason', value: reason },
+    ...(fileUploadRequested ? [{ label: 'Upload requested', value: UPLOAD_REQUESTED_NOTE }] : []),
+  ];
+}
+
 async function sendApprovalEmails({ orgId, accessRequest, requester, server, reason, approvers }) {
   const durationLabel = formatDurationLabel(accessRequest.requestedDuration);
   for (const approver of approvers) {
@@ -94,6 +114,7 @@ async function sendApprovalEmails({ orgId, accessRequest, requester, server, rea
         environment: server.environment,
         reason,
         durationLabel,
+        uploadRequested: !!accessRequest.fileUploadRequested,
         approveUrl: `${base}?intent=approve`,
         rejectUrl: `${base}?intent=reject`,
       });
@@ -416,19 +437,14 @@ export async function submit({
         body: `${requester.name} is requesting ${protocol} access to ${server.displayName || server.hostname} (${server.environment}). Reason: ${reason}`,
         metadata: { accessRequestId: accessRequest.id, requesterId, serverId },
         chat: {
-          fields: [
-            { label: 'Requester', value: requester.name },
-            { label: 'Server', value: server.displayName || server.hostname },
-            { label: 'Environment', value: server.environment },
-            { label: 'Login as', value: requestedPrincipal },
-            { label: 'Reason', value: reason },
-          ],
+          fields: submittedChatFields({ requester, server, requestedPrincipal, reason, fileUploadRequested }),
           url: `${config.frontendUrl}/access-requests?request=${accessRequest.id}`,
           context: {
             environment: server.environment,
             customerId: server.customerId,
             accessRequestId: accessRequest.id,
             serverName: server.displayName || server.hostname,
+            fileUploadRequested: !!fileUploadRequested,
           },
         },
       });
@@ -626,10 +642,12 @@ export async function submit({
  *   platform. Recorded on the audit entry, because "was this production
  *   approval made by someone logged in, or by whoever held a link?" is a
  *   question the audit log could not previously answer.
- * @param {boolean} [params.allowUpload] - `false` approves an upload-requested
- *   request without upload ("Approve without upload"). Ignored unless the
- *   policy is UPLOAD_ON_REQUEST and upload was requested; omitted (email
- *   link, chat button) approves with upload as requested.
+ * @param {boolean} [params.allowUpload] - `true` approves an upload-requested
+ *   request WITH upload. Anything else — `false` ("Approve without upload")
+ *   or omitted (email link, token page, chat button that didn't say "with
+ *   upload") — approves download only. Ignored unless the policy is
+ *   UPLOAD_ON_REQUEST and upload was requested. The web review route keeps
+ *   its own default (omitted = as requested), see routes/accessRequests.js.
  */
 export async function review({ requestId, reviewerId, decision, approvedDuration, deniedReason, allowUpload, via = 'session' }) {
   if (!requestId) throw new ApiError(400, 'requestId is required');
@@ -817,6 +835,8 @@ export async function review({ requestId, reviewerId, decision, approvedDuration
  *   username: string,
  *   expiresAt: Date,
  *   connectCommand: string,
+ *   hostKeyFingerprint: string|null,
+ *   hostKeyAlgorithm: string|null,
  * }>}
  */
 export async function generateSshCredentials({
@@ -994,6 +1014,12 @@ export async function generateSshCredentials({
       username: primaryPrincipal,
       expiresAt: accessRequest.expiresAt,
       connectCommand,
+      // The host key Shellius pinned for this server (first web-terminal
+      // connect), so a native client can verify it is talking to the same
+      // machine: the CLI checks it and runs with StrictHostKeyChecking=yes.
+      // Null until the server has been pinned.
+      hostKeyFingerprint: server.hostKeyFingerprint || null,
+      hostKeyAlgorithm: server.hostKeyAlgorithm || null,
     };
 
     return result;

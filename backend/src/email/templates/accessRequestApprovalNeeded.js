@@ -15,6 +15,7 @@ export function render({
   environment,
   reason,
   durationLabel,
+  uploadRequested = false,
   approveUrl,
   rejectUrl,
 }) {
@@ -42,6 +43,7 @@ export function render({
         <strong>Environment:</strong> <span style="display:inline-block;padding:2px 8px;background:#fef3c7;color:#92400e;border-radius:4px;font-size:11px;font-weight:600;text-transform:uppercase">${safeEnv}</span><br>
         ${safeDuration ? `<strong>Requested for:</strong> ${safeDuration}<br>` : ''}
         <strong>Reason:</strong> ${safeReason}
+        ${uploadRequested ? `<br><strong>Upload requested:</strong> Yes — the requester also wants to upload files. Approve on the confirmation page grants download only unless you choose <em>Approve with upload</em>.` : ''}
       </td></tr>
     </table>
     <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:32px auto;">
@@ -59,7 +61,7 @@ export function render({
 
 ${requesterName} requested access to ${serverHostname} (${environment}).
 ${durationLabel ? `Requested for: ${durationLabel}\n` : ''}Reason: ${reason}
-
+${uploadRequested ? 'Upload requested: Yes. Approving grants download only unless you choose "Approve with upload" on the confirmation page.\n' : ''}
 Approve: ${approveUrl}
 Reject:  ${rejectUrl}
 

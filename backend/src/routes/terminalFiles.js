@@ -19,12 +19,25 @@ import asyncHandler from '../utils/asyncHandler.js';
 import ApiError from '../utils/ApiError.js';
 import * as sftpService from '../services/sftpService.js';
 import { userRateLimiter } from '../middleware/rateLimiter.js';
+import { denyApiTokens } from '../middleware/apiTokenAuth.js';
 
 const router = express.Router();
+
+// Interactive sessions belong to people (and the parent router already
+// refuses tokens): never let an API token list, change or mint download
+// tickets for a live session's files, whatever path spelling got it here.
+router.use(denyApiTokens);
 
 // Listing and stat are not audited (too chatty to be useful) — rate limited
 // instead, so the API can't be used to crawl a filesystem at full speed.
 const browseLimiter = userRateLimiter({ keyPrefix: 'rl:ft-browse', windowSeconds: 60, max: 240 });
+// Changes, upload bookkeeping and download tickets (a zip ticket walks the
+// folder on the target).
+const mutateLimiter = userRateLimiter({ keyPrefix: 'rl:ft-mutate', windowSeconds: 60, max: 120 });
+const ticketLimiter = userRateLimiter({ keyPrefix: 'rl:ft-ticket', windowSeconds: 60, max: 60 });
+// Chunk PUTs: generous (1 MiB chunks on a fast link are many per second);
+// memory is bounded by the in-flight caps in the service, not by this.
+const chunkLimiter = userRateLimiter({ keyPrefix: 'rl:ft-chunk', windowSeconds: 60, max: 3000 });
 
 const pathString = Joi.string().max(4096);
 
@@ -69,6 +82,7 @@ router.get(
 
 router.post(
   '/sessions/:id/files/mkdir',
+  mutateLimiter,
   validate(Joi.object({ path: pathString.required() })),
   asyncHandler(async (req, res) => {
     ok(res, await sftpService.mkdir(req.params.id, owner(req), req.body));
@@ -77,6 +91,7 @@ router.post(
 
 router.post(
   '/sessions/:id/files/rename',
+  mutateLimiter,
   validate(Joi.object({ from: pathString.required(), to: pathString.required(), overwrite: Joi.boolean().default(false) })),
   asyncHandler(async (req, res) => {
     ok(res, await sftpService.rename(req.params.id, owner(req), req.body));
@@ -85,6 +100,7 @@ router.post(
 
 router.delete(
   '/sessions/:id/files',
+  mutateLimiter,
   validate(Joi.object({ path: pathString.required() }), 'query'),
   asyncHandler(async (req, res) => {
     ok(res, await sftpService.remove(req.params.id, owner(req), { path: req.validQuery.path }));
@@ -95,6 +111,7 @@ router.delete(
 
 router.post(
   '/sessions/:id/files/uploads',
+  mutateLimiter,
   validate(
     Joi.object({
       path: pathString.required(),
@@ -108,47 +125,32 @@ router.post(
 );
 
 /**
- * Raw body parser sized to exactly this chunk. Local to the chunk route: the
- * app keeps express's 100kb default everywhere else (see app.js). A body
- * that is larger than the chunk should be, or whose Content-Length lies, is
- * a CHUNK_SIZE_MISMATCH rather than a generic 413/400.
+ * The chunk body is streamed straight into the part file by the service
+ * (hashing as it goes), never buffered whole: the app keeps express's 100kb
+ * JSON default everywhere else (see app.js). A declared Content-Length that
+ * isn't the chunk's exact size is refused before a byte is read.
  */
-function readChunkBody(req, res, expectedLength) {
-  const declared = req.headers['content-length'];
-  if (declared !== undefined && Number(declared) !== expectedLength) {
-    return Promise.reject(
-      new ApiError(400, `Chunk must be exactly ${expectedLength} bytes (Content-Length ${declared})`, { code: 'CHUNK_SIZE_MISMATCH' })
-    );
-  }
-  const parser = express.raw({ type: () => true, limit: Math.max(expectedLength, 1) });
-  return new Promise((resolve, reject) => {
-    parser(req, res, (err) => {
-      if (!err) return resolve();
-      if (err.type === 'entity.too.large' || err.type === 'request.size.invalid') {
-        return reject(new ApiError(400, `Chunk must be exactly ${expectedLength} bytes`, { code: 'CHUNK_SIZE_MISMATCH' }));
-      }
-      if (err.type === 'request.aborted') return reject(new ApiError(400, 'Chunk upload was interrupted', { code: 'CHUNK_SIZE_MISMATCH' }));
-      return reject(err);
-    });
-  });
-}
-
 router.put(
   '/sessions/:id/files/uploads/:uploadId/chunks/:index',
+  chunkLimiter,
   asyncHandler(async (req, res) => {
-    // Refusals (mode, unknown upload, bad index, too many transfers) happen
-    // before the body is read.
+    // Refusals (mode, unknown upload, bad index, completing, in-flight caps,
+    // a conflicting earlier chunk) happen before the body is read.
     const chunk = await sftpService.beginChunk(req.params.id, owner(req), {
       uploadId: req.params.uploadId,
       index: req.params.index,
+      sha256: req.get('x-chunk-sha256'),
     });
-    res.on('close', chunk.release);
     try {
-      await readChunkBody(req, res, chunk.expectedLength);
-      ok(res, await chunk.write(req.body, req.get('x-chunk-sha256')));
-    } catch (err) {
+      const declared = req.headers['content-length'];
+      if (declared !== undefined && Number(declared) !== chunk.expectedLength) {
+        throw new ApiError(400, `Chunk must be exactly ${chunk.expectedLength} bytes (Content-Length ${declared})`, {
+          code: 'CHUNK_SIZE_MISMATCH',
+        });
+      }
+      ok(res, await chunk.write(req));
+    } finally {
       chunk.release();
-      throw err;
     }
   })
 );
@@ -162,6 +164,7 @@ router.get(
 
 router.post(
   '/sessions/:id/files/uploads/:uploadId/complete',
+  mutateLimiter,
   asyncHandler(async (req, res) => {
     ok(res, await sftpService.completeUpload(req.params.id, owner(req), { uploadId: req.params.uploadId }));
   })
@@ -169,6 +172,7 @@ router.post(
 
 router.delete(
   '/sessions/:id/files/uploads/:uploadId',
+  mutateLimiter,
   asyncHandler(async (req, res) => {
     ok(res, await sftpService.abortUpload(req.params.id, owner(req), { uploadId: req.params.uploadId }));
   })
@@ -178,10 +182,19 @@ router.delete(
 
 router.post(
   '/sessions/:id/files/download-ticket',
+  ticketLimiter,
   validate(Joi.object({ path: pathString.required(), kind: Joi.string().valid('file', 'zip').default('file') })),
   asyncHandler(async (req, res) => {
     ok(res, await sftpService.createDownloadTicket(req.params.id, owner(req), req.body));
   })
 );
+
+// A 429 from the service says when to come back (chunkedUpload.js honours it).
+router.use((err, req, res, next) => {
+  if (err?.statusCode === 429 && !res.headersSent) {
+    res.set('Retry-After', String(err.details?.retryAfterSeconds ?? 1));
+  }
+  next(err);
+});
 
 export default router;

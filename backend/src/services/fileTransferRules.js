@@ -29,7 +29,9 @@ export const FILE_TRANSFER_MODES = ['NONE', 'DOWNLOAD', 'FULL'];
  * @param {object} opts
  * @param {boolean} [opts.uploadRequested] - the request ticked "I need to upload files"
  * @param {boolean} [opts.reviewed]        - approved by a person (review()), not auto-approved
- * @param {boolean} [opts.allowUpload]     - reviewer's choice; only `false` narrows
+ * @param {boolean} [opts.allowUpload]     - reviewer's choice; a reviewed approval grants
+ *   upload only when this is exactly `true` (fail closed: chat, email and
+ *   token-link approvals that don't say "with upload" get download only)
  * @returns {'NONE'|'DOWNLOAD'|'FULL'}
  */
 export function effectiveMode(policyMode, { uploadRequested = false, reviewed = false, allowUpload } = {}) {
@@ -40,7 +42,7 @@ export function effectiveMode(policyMode, { uploadRequested = false, reviewed = 
       return 'FULL';
     case 'UPLOAD_ON_REQUEST':
       if (!uploadRequested) return 'DOWNLOAD';
-      if (reviewed && allowUpload === false) return 'DOWNLOAD';
+      if (reviewed && allowUpload !== true) return 'DOWNLOAD';
       return 'FULL';
     case 'DOWNLOAD_ONLY':
     default:

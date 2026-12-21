@@ -10,6 +10,7 @@ import bcrypt from 'bcryptjs';
 import asyncHandler from '../utils/asyncHandler.js';
 import ApiError from '../utils/ApiError.js';
 import authenticate from '../middleware/auth.js';
+import { denyApiTokens } from '../middleware/apiTokenAuth.js';
 import tenant from '../middleware/tenant.js';
 import { requirePermission } from '../middleware/rbac.js';
 import audit from '../middleware/audit.js';
@@ -21,7 +22,7 @@ import { log as auditLog } from '../services/auditService.js';
 // --- self-service router (/api/mfa) -----------------------------------------
 
 const router = express.Router();
-router.use(authenticate, tenant);
+router.use(authenticate, denyApiTokens, tenant);
 
 async function loadUser(req) {
   const user = await prisma.user.findUnique({ where: { id: req.user.userId } });
@@ -211,7 +212,7 @@ export default router;
 // --- super_admin config router (/api/settings/mfa) --------------------------
 
 export const configRouter = express.Router();
-configRouter.use(authenticate, tenant);
+configRouter.use(authenticate, denyApiTokens, tenant);
 
 const mfaConfigSchema = Joi.object({
   enabled: Joi.boolean().required(),

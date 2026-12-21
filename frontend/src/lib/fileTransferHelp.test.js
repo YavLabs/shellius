@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   transferCommands,
+  shellQuote,
   winscpSteps,
   buildCredentialReadme,
   expiryNote,
@@ -65,5 +66,30 @@ describe('buildCredentialReadme', () => {
   it('mentions the VPN only for private addresses', () => {
     expect(buildCredentialReadme(base)).not.toContain('VPN');
     expect(buildCredentialReadme({ ...base, privateAddress: true })).toContain('VPN');
+  });
+});
+
+describe('shell quoting of copy-paste commands', () => {
+  it('leaves ordinary user@host alone', () => {
+    expect(shellQuote('ubuntu@203.0.113.10')).toBe('ubuntu@203.0.113.10');
+    expect(shellQuote('ops@[fd00::5]')).toBe('ops@[fd00::5]');
+  });
+
+  it('quotes anything a shell would interpret, including quotes themselves', () => {
+    expect(shellQuote('a b')).toBe("'a b'");
+    expect(shellQuote('x;rm -rf ~')).toBe("'x;rm -rf ~'");
+    expect(shellQuote('$(id)')).toBe("'$(id)'");
+    expect(shellQuote("it's")).toBe("'it'\\''s'");
+    expect(shellQuote('')).toBe("''");
+  });
+
+  it('a hostile username or host cannot break out of the sftp/scp command', () => {
+    const c = transferCommands({ username: 'u$(touch /tmp/x)', host: 'h;id', port: 22 });
+    expect(c.sftp.endsWith(" -P 22 'u$(touch /tmp/x)@h;id'")).toBe(true);
+    expect(c.scpDownload).toContain("'u$(touch /tmp/x)@h;id':/path/to/file .");
+    const q = transferCommands({ username: "o'brien", host: '10.0.0.1' });
+    expect(q.sftp.endsWith(" 'o'\\''brien@10.0.0.1'")).toBe(true);
+    // A port that isn't a number never reaches the command line.
+    expect(transferCommands({ username: 'u', host: 'h', port: '22; id' }).sftp).toContain('-P 22 u@h');
   });
 });

@@ -10,6 +10,7 @@
  */
 
 import fs from 'fs';
+import { PassThrough, Readable } from 'stream';
 import fsp from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
@@ -23,6 +24,7 @@ import terminalRouter from '../terminal.js';
 import fileDownloadRouter from '../fileDownload.js';
 import errorHandler from '../../middleware/errorHandler.js';
 import { generateAccessToken } from '../../utils/jwt.js';
+import { generateApiToken } from '../../utils/apiToken.js';
 import * as hub from '../../services/terminalHub.js';
 import * as sessionService from '../../services/sessionService.js';
 import * as sftpService from '../../services/sftpService.js';
@@ -38,6 +40,8 @@ const sha = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
 
 function buildApp() {
   const app = express();
+  // So a test can play a second client address with X-Forwarded-For.
+  app.set('trust proxy', true);
   app.use('/api/file-download', fileDownloadRouter);
   app.use(express.json());
   app.use('/api/terminal', terminalRouter);
@@ -158,6 +162,31 @@ describe('ownership and mode enforcement', () => {
     expect(missing.body.error.code).toBe('SESSION_NOT_FOUND');
   });
 
+  live('an API token never reaches the Files API, in any path spelling', async () => {
+    const s = await openSession('FULL');
+    await fsp.writeFile(s.local(`${HOME}/t.txt`), 'token');
+    const { token, hash, prefix } = generateApiToken('personal');
+    await prisma.apiToken.create({
+      data: { orgId: org.id, userId: user.id, kind: 'personal', name: 'ft test', tokenHash: hash, tokenPrefix: prefix, scopes: [], expiresAt: new Date(Date.now() + 3600_000) },
+    });
+    const id = s.id;
+    const probes = [
+      request(app).get(`/api/terminal/sessions/${id}/files`),
+      request(app).get(`/api/Terminal/sessions/${id}/files`),
+      request(app).get(`/api/TERMINAL/sessions/${id}/files/stat`).query({ path: 't.txt' }),
+      request(app).post(`/api/Terminal/sessions/${id}/files/download-ticket`).send({ path: 't.txt' }),
+      request(app).post(`/api/terminal//sessions/${id}/files/mkdir`).send({ path: 'd' }),
+      request(app).post(`/api/Terminal/ws-ticket`).send({}),
+    ];
+    for (const probe of probes) {
+      const res = await auth(probe, token);
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('TOKEN_NOT_ALLOWED_HERE');
+    }
+    expect(fs.existsSync(s.local(`${HOME}/d`))).toBe(false);
+    await prisma.apiToken.deleteMany({ where: { orgId: org.id } });
+  });
+
   live('NONE: nothing works, not even listing', async () => {
     const s = await openSession('NONE');
     const res = await auth(request(app).get(`${api(s)}/files`));
@@ -239,6 +268,10 @@ describe('browse, mkdir, rename, delete', () => {
     await fsp.writeFile(path.join(h, 'A.log'), '');
     await fsp.symlink('/etc/hosts', path.join(h, 'link'));
     await fsp.writeFile(path.join(h, '.big.iso.shellius-part-AAAAAAAAAAAAAAAAAAAAAA'), 'junk');
+    const old = new Date(Date.now() - 2 * 24 * 3600 * 1000);
+    await fsp.utimes(path.join(h, '.big.iso.shellius-part-AAAAAAAAAAAAAAAAAAAAAA'), old, old);
+    // Unknown upload but recent: could be someone's own file, left alone.
+    await fsp.writeFile(path.join(h, '.mine.txt.shellius-part-BBBBBBBBBBBBBBBBBBBBBB'), 'mine');
 
     const res = await auth(request(app).get(`${api(s)}/files`));
     expect(res.status).toBe(200);
@@ -253,9 +286,17 @@ describe('browse, mkdir, rename, delete', () => {
     expect(new Date(b.mtime).toISOString()).toBe(b.mtime);
     expect(data.entries.find((e) => e.name === 'link')).toMatchObject({ type: 'symlink', linkTarget: '/etc/hosts' });
 
-    // The stale part file (no Redis state) is swept in the background.
+    // The stale part file (no Redis state, over a day old) is swept in the
+    // background, and audited; the recent one is not.
     await new Promise((r) => setTimeout(r, 100));
     expect(fs.existsSync(path.join(h, '.big.iso.shellius-part-AAAAAAAAAAAAAAAAAAAAAA'))).toBe(false);
+    expect(fs.existsSync(path.join(h, '.mine.txt.shellius-part-BBBBBBBBBBBBBBBBBBBBBB'))).toBe(true);
+    expect((await lastAudit('session.file.delete', s.id)).metadata).toMatchObject({
+      path: `${HOME}/.big.iso.shellius-part-AAAAAAAAAAAAAAAAAAAAAA`,
+      reason: 'STALE_PART_FILE',
+      automatic: true,
+      uploadId: 'AAAAAAAAAAAAAAAAAAAAAA',
+    });
 
     const stat = await auth(request(app).get(`${api(s)}/files/stat`)).query({ path: '/home/tester/b.txt' });
     expect(stat.body.data.entry.size).toBe(5);
@@ -477,19 +518,21 @@ describe('chunked uploads', () => {
     const owner = { userId: user.id, orgId: org.id };
     const ids = [];
     for (let i = 0; i < 4; i += 1) {
-      const u = await sftpService.createUpload(s.id, owner, { path: `c${i}.bin`, size: 10 });
+      const u = await sftpService.createUpload(s.id, owner, { path: `c${i}.bin`, size: i === 0 ? 2 * MIB : 10 });
       ids.push(u.uploadId);
     }
+    const h = sha(Buffer.alloc(10));
     const held = [];
-    for (let i = 0; i < 3; i += 1) held.push(await sftpService.beginChunk(s.id, owner, { uploadId: ids[i], index: 0 }));
-    // A second chunk of an upload already in flight shares its slot.
-    const shared = await sftpService.beginChunk(s.id, owner, { uploadId: ids[0], index: 0 });
-    await expect(sftpService.beginChunk(s.id, owner, { uploadId: ids[3], index: 0 })).rejects.toMatchObject({
+    for (let i = 0; i < 3; i += 1) held.push(await sftpService.beginChunk(s.id, owner, { uploadId: ids[i], index: 0, sha256: h }));
+    // Another chunk of an upload already in flight shares its slot.
+    const shared = await sftpService.beginChunk(s.id, owner, { uploadId: ids[0], index: 1, sha256: h });
+    await expect(sftpService.beginChunk(s.id, owner, { uploadId: ids[3], index: 0, sha256: h })).rejects.toMatchObject({
       statusCode: 429,
       code: 'TOO_MANY_TRANSFERS',
     });
     const res = await putChunk(s, ids[3], 0, Buffer.alloc(10));
     expect(res.status).toBe(429);
+    expect(res.headers['retry-after']).toBe('1');
     shared.release();
     held[1].release();
     expect((await putChunk(s, ids[3], 0, Buffer.alloc(10))).status).toBe(200);
@@ -565,14 +608,29 @@ describe('downloads', () => {
     // A stale If-Range means "the file changed": whole file, 200.
     const stale = await request(app).get(t.body.data.url).set('Range', 'bytes=0-9').set('If-Range', 'W/"other"').buffer(true).parse(binary);
     expect(stale.status).toBe(200);
-    const fresh = await request(app).get(t.body.data.url).set('Range', 'bytes=0-9').set('If-Range', full.headers.etag).buffer(true).parse(binary);
+    // Our ETag is weak, and If-Range needs a strong match (RFC 9110): it
+    // never resumes on it. An exact Last-Modified does.
+    expect(full.headers.etag.startsWith('W/')).toBe(true);
+    const weak = await request(app).get(t.body.data.url).set('Range', 'bytes=0-9').set('If-Range', full.headers.etag).buffer(true).parse(binary);
+    expect(weak.status).toBe(200);
+    const fresh = await request(app).get(t.body.data.url).set('Range', 'bytes=0-9').set('If-Range', full.headers['last-modified']).buffer(true).parse(binary);
     expect(fresh.status).toBe(206);
 
-    // Audited once per ticket, with bytesSent; transfer recorded once.
+    // Every whole-file GET is audited (full, stale If-Range, weak If-Range),
+    // plus the first ranged one; the transfer is recorded once per ticket.
     await new Promise((r) => setTimeout(r, 50));
-    const rows = await prisma.auditLog.findMany({ where: { orgId: org.id, action: 'session.file.download', resourceId: s.id } });
-    expect(rows).toHaveLength(1);
+    const rows = await prisma.auditLog.findMany({
+      where: { orgId: org.id, action: 'session.file.download', resourceId: s.id },
+      orderBy: { createdAt: 'asc' },
+    });
+    expect(rows).toHaveLength(4);
+    expect(rows.filter((r) => r.metadata.range)).toHaveLength(1);
     expect(rows[0].metadata).toMatchObject({ path: `${HOME}/r.bin`, size: content.length, bytesSent: content.length });
+
+    // Pinned to the first client address that redeemed it.
+    const elsewhere = await request(app).get(t.body.data.url).set('X-Forwarded-For', '203.0.113.7');
+    expect(elsewhere.status).toBe(401);
+    expect(elsewhere.body.error.code).toBe('TICKET_INVALID');
     const session = await prisma.session.findUnique({ where: { id: s.id } });
     expect(session.metadata.fileTransfers).toHaveLength(1);
 
@@ -683,6 +741,363 @@ describe('downloads', () => {
       await updateFileTransferSettings(org.id, { maxBytes: 10 * 1024 * MIB });
     }
   });
+});
+
+// ---------------------------------------------------------------------------
+// Security hardening (2.2.0 review)
+// ---------------------------------------------------------------------------
+
+/** A Readable we feed by hand, to stand in for a slow request body. */
+function manualBody() {
+  const body = new PassThrough();
+  return body;
+}
+
+describe('chunk uploads: bounded memory and in-flight caps (#2)', () => {
+  live('the body is streamed into the part file, never buffered whole', async () => {
+    const s = await openSession('FULL');
+    const owner = { userId: user.id, orgId: org.id };
+    const buf = crypto.randomBytes(MIB);
+    const u = await sftpService.createUpload(s.id, owner, { path: 'stream.bin', size: buf.length });
+    const chunk = await sftpService.beginChunk(s.id, owner, { uploadId: u.uploadId, index: 0, sha256: sha(buf) });
+    const body = manualBody();
+    const done = chunk.write(body);
+    body.write(buf.subarray(0, 512 * 1024));
+    // Half the body is already on the target before the rest has arrived.
+    for (let i = 0; i < 50 && s.sftp.calls.filter((c) => c === 'write').length === 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(s.sftp.calls.filter((c) => c === 'write').length).toBeGreaterThan(0);
+    body.end(buf.subarray(512 * 1024));
+    expect(await done).toEqual({ index: 0, received: 1 });
+    const res = await auth(request(app).post(`${api(s)}/files/uploads/${u.uploadId}/complete`));
+    expect(res.status).toBe(200);
+    expect((await fsp.readFile(s.local(`${HOME}/stream.bin`))).equals(buf)).toBe(true);
+  });
+
+  live('a body longer than the chunk (no Content-Length) is refused and not recorded', async () => {
+    const s = await openSession('FULL');
+    const owner = { userId: user.id, orgId: org.id };
+    const u = await sftpService.createUpload(s.id, owner, { path: 'long.bin', size: 10 });
+    const chunk = await sftpService.beginChunk(s.id, owner, { uploadId: u.uploadId, index: 0, sha256: sha(Buffer.alloc(10)) });
+    await expect(chunk.write(Readable.from([Buffer.alloc(6), Buffer.alloc(6)]))).rejects.toMatchObject({ code: 'CHUNK_SIZE_MISMATCH' });
+    expect((await sftpService.getUpload(s.id, owner, { uploadId: u.uploadId })).received).toEqual([]);
+  });
+
+  live('a wrong hash after streaming leaves the chunk unrecorded; the correct resend wins', async () => {
+    const s = await openSession('FULL');
+    const good = Buffer.alloc(100, 7);
+    const { body } = await auth(request(app).post(`${api(s)}/files/uploads`)).send({ path: 'h.bin', size: 100 });
+    const bad = await putChunk(s, body.data.uploadId, 0, Buffer.alloc(100, 9), sha(good));
+    expect(bad.status).toBe(422);
+    expect((await auth(request(app).get(`${api(s)}/files/uploads/${body.data.uploadId}`))).body.data.received).toEqual([]);
+    expect((await putChunk(s, body.data.uploadId, 0, good)).status).toBe(200);
+    expect((await auth(request(app).post(`${api(s)}/files/uploads/${body.data.uploadId}/complete`))).status).toBe(200);
+    expect((await fsp.readFile(s.local(`${HOME}/h.bin`))).equals(good)).toBe(true);
+  });
+
+  live('caps: same index twice, >4 chunks of one upload, >8 chunks per user — 429 before the body', async () => {
+    const owner = { userId: user.id, orgId: org.id };
+    const a = await openSession('FULL');
+    const b = await openSession('FULL');
+    const h = sha(Buffer.from('x'));
+    const big = await sftpService.createUpload(a.id, owner, { path: 'big.bin', size: 10 * MIB });
+    const held = [];
+    held.push(await sftpService.beginChunk(a.id, owner, { uploadId: big.uploadId, index: 0, sha256: h }));
+    await expect(sftpService.beginChunk(a.id, owner, { uploadId: big.uploadId, index: 0, sha256: h })).rejects.toMatchObject({
+      statusCode: 429,
+      code: 'CHUNK_IN_PROGRESS',
+    });
+    for (let i = 1; i < 4; i += 1) held.push(await sftpService.beginChunk(a.id, owner, { uploadId: big.uploadId, index: i, sha256: h }));
+    await expect(sftpService.beginChunk(a.id, owner, { uploadId: big.uploadId, index: 4, sha256: h })).rejects.toMatchObject({
+      statusCode: 429,
+      code: 'TOO_MANY_TRANSFERS',
+    });
+    // Per user, across sessions: 4 held on a, 4 more on b, the 9th refused.
+    const other1 = await sftpService.createUpload(b.id, owner, { path: 'o1.bin', size: 10 * MIB });
+    for (let i = 0; i < 4; i += 1) held.push(await sftpService.beginChunk(b.id, owner, { uploadId: other1.uploadId, index: i, sha256: h }));
+    const other2 = await sftpService.createUpload(b.id, owner, { path: 'o2.bin', size: 10 });
+    await expect(sftpService.beginChunk(b.id, owner, { uploadId: other2.uploadId, index: 0, sha256: h })).rejects.toMatchObject({
+      statusCode: 429,
+      code: 'TOO_MANY_TRANSFERS',
+    });
+    // Over HTTP the refusal carries Retry-After and costs no body read.
+    const writesBefore = b.sftp.calls.filter((c) => c === 'write').length;
+    const res = await putChunk(b, other2.uploadId, 0, Buffer.alloc(10));
+    expect(res.status).toBe(429);
+    expect(res.headers['retry-after']).toBe('1');
+    expect(b.sftp.calls.filter((c) => c === 'write').length).toBe(writesBefore);
+    for (const c of held) c.release();
+    expect(sftpService.__testing.userChunksInFlight.get(user.id)).toBeUndefined();
+    expect((await putChunk(b, other2.uploadId, 0, Buffer.alloc(10))).status).toBe(200);
+  });
+
+  live('a declared Content-Length that is not the chunk size is refused', async () => {
+    const s = await openSession('FULL');
+    const { body } = await auth(request(app).post(`${api(s)}/files/uploads`)).send({ path: 'cl.bin', size: 10 });
+    const res = await putChunk(s, body.data.uploadId, 0, Buffer.alloc(11));
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe('CHUNK_SIZE_MISMATCH');
+    expect(sftpService.__testing.userChunksInFlight.get(user.id)).toBeUndefined();
+  });
+});
+
+describe('manifest vs file: first hash wins, one completion at a time (#6)', () => {
+  live('a chunk already received cannot be rewritten with other bytes', async () => {
+    const s = await openSession('FULL');
+    const good = Buffer.from('0123456789');
+    const { body } = await auth(request(app).post(`${api(s)}/files/uploads`)).send({ path: 'fw.bin', size: 10 });
+    const { uploadId } = body.data;
+    expect((await putChunk(s, uploadId, 0, good)).status).toBe(200);
+    const evil = await putChunk(s, uploadId, 0, Buffer.from('xxxxxxxxxx'));
+    expect(evil.status).toBe(409);
+    expect(evil.body.error.code).toBe('CHUNK_CONFLICT');
+    expect((await lastAudit('session.file.upload.denied', s.id)).metadata).toMatchObject({ reason: 'CHUNK_CONFLICT', index: 0 });
+    // The same bytes again are still an idempotent 200.
+    expect((await putChunk(s, uploadId, 0, good)).status).toBe(200);
+    const done = await auth(request(app).post(`${api(s)}/files/uploads/${uploadId}/complete`));
+    expect(done.body.data.manifestSha256).toBe(sha(Buffer.from(sha(good), 'utf8')));
+    expect(await fsp.readFile(s.local(`${HOME}/fw.bin`), 'utf8')).toBe('0123456789');
+  });
+
+  live('while completing, chunks and a second complete are refused; a failed complete lifts it', async () => {
+    const s = await openSession('FULL');
+    const { body } = await auth(request(app).post(`${api(s)}/files/uploads`)).send({ path: 'cmp.bin', size: MIB + 10 });
+    const { uploadId } = body.data;
+    // Incomplete: refused, and the flag does not stick.
+    const early = await auth(request(app).post(`${api(s)}/files/uploads/${uploadId}/complete`));
+    expect(early.body.error.code).toBe('UPLOAD_INCOMPLETE');
+    expect(await redis.hget(`ft:up:${uploadId}`, 'completing')).toBeNull();
+    expect((await putChunk(s, uploadId, 0, Buffer.alloc(MIB, 1))).status).toBe(200);
+
+    await redis.hset(`ft:up:${uploadId}`, 'completing', '1');
+    const blocked = await putChunk(s, uploadId, 1, Buffer.alloc(10, 2));
+    expect(blocked.status).toBe(409);
+    expect(blocked.body.error.code).toBe('UPLOAD_COMPLETING');
+    const twice = await auth(request(app).post(`${api(s)}/files/uploads/${uploadId}/complete`));
+    expect(twice.body.error.code).toBe('UPLOAD_COMPLETING');
+    await redis.hdel(`ft:up:${uploadId}`, 'completing');
+
+    expect((await putChunk(s, uploadId, 1, Buffer.alloc(10, 2))).status).toBe(200);
+    const [r1, r2] = await Promise.all([
+      auth(request(app).post(`${api(s)}/files/uploads/${uploadId}/complete`)),
+      auth(request(app).post(`${api(s)}/files/uploads/${uploadId}/complete`)),
+    ]);
+    const statuses = [r1.status, r2.status].sort();
+    expect(statuses[0]).toBe(200);
+    expect([404, 409]).toContain(statuses[1]);
+    expect((await fsp.stat(s.local(`${HOME}/cmp.bin`))).size).toBe(MIB + 10);
+  });
+});
+
+describe('part files: exclusive create, no symlink swaps, session-end races (#9)', () => {
+  live('the part file is created exclusively and written through the handle opened then', async () => {
+    const s = await openSession('FULL');
+    const victim = s.local(`${HOME}/victim.txt`);
+    await fsp.writeFile(victim, 'precious');
+    const { body } = await auth(request(app).post(`${api(s)}/files/uploads`)).send({ path: 'swap.bin', size: 8 });
+    const { uploadId, partPath } = body.data;
+    // Someone with write access to the folder swaps the part file for a link.
+    await fsp.unlink(s.local(partPath));
+    await fsp.symlink(victim, s.local(partPath));
+    expect((await putChunk(s, uploadId, 0, Buffer.from('OVERWRIT'))).status).toBe(200);
+    expect(await fsp.readFile(victim, 'utf8')).toBe('precious');
+    const res = await auth(request(app).post(`${api(s)}/files/uploads/${uploadId}/complete`));
+    expect(res.status).toBe(404);
+    expect(res.body.error.code).toBe('UPLOAD_NOT_FOUND');
+    expect(await fsp.readFile(victim, 'utf8')).toBe('precious');
+    expect(fs.existsSync(s.local(`${HOME}/swap.bin`))).toBe(false);
+  });
+
+  live('if the handle must be reopened, a part file that became a symlink is refused', async () => {
+    const s = await openSession('FULL');
+    const victim = s.local(`${HOME}/victim2.txt`);
+    await fsp.writeFile(victim, 'precious');
+    const { body } = await auth(request(app).post(`${api(s)}/files/uploads`)).send({ path: 'swap2.bin', size: 8 });
+    const { uploadId, partPath } = body.data;
+    const live = sftpService.__testing.states.get(s.id).uploads.get(uploadId);
+    live.handleSftp = {}; // as if the SFTP channel had been reopened
+    await fsp.unlink(s.local(partPath));
+    await fsp.symlink(victim, s.local(partPath));
+    const res = await putChunk(s, uploadId, 0, Buffer.from('OVERWRIT'));
+    expect(res.status).toBe(409);
+    expect(await fsp.readFile(victim, 'utf8')).toBe('precious');
+  });
+
+  live('a chunk still streaming when the session ends stops and records nothing', async () => {
+    const s = await openSession('FULL');
+    const owner = { userId: user.id, orgId: org.id };
+    const buf = crypto.randomBytes(MIB);
+    const u = await sftpService.createUpload(s.id, owner, { path: 'end.bin', size: buf.length });
+    const chunk = await sftpService.beginChunk(s.id, owner, { uploadId: u.uploadId, index: 0, sha256: sha(buf) });
+    const body = manualBody();
+    const done = chunk.write(body);
+    body.write(buf.subarray(0, 300 * 1024));
+    await new Promise((r) => setTimeout(r, 30));
+    await hub.end(s.id, 'expired');
+    body.end(buf.subarray(300 * 1024));
+    await expect(done).rejects.toBeTruthy();
+    expect(await redis.exists(`ft:up:${u.uploadId}:c`)).toBe(0);
+    expect(fs.existsSync(s.local(u.partPath))).toBe(false);
+    expect(sftpService.__testing.userChunksInFlight.get(user.id)).toBeUndefined();
+  });
+
+  live('expired tickets are forgotten in memory', async () => {
+    const s = await openSession('DOWNLOAD');
+    await fsp.writeFile(s.local(`${HOME}/p.txt`), 'p');
+    const t1 = await auth(request(app).post(`${api(s)}/files/download-ticket`)).send({ path: 'p.txt' });
+    const st = sftpService.__testing.states.get(s.id);
+    st.tickets.set(t1.body.data.ticket, Date.now() - 1);
+    await auth(request(app).post(`${api(s)}/files/download-ticket`)).send({ path: 'p.txt' });
+    expect(st.tickets.has(t1.body.data.ticket)).toBe(false);
+    expect(st.tickets.size).toBe(1);
+  });
+});
+
+describe('zip pre-walk is bounded and gated (#3)', () => {
+  live('caps on entries visited and on depth; symlinks never descended even if listed as folders', async () => {
+    const root = await makeRemoteRoot(HOME);
+    const sftp = new FakeSftp(root, { home: HOME });
+    const base = path.join(root, HOME, 'tree');
+    await fsp.mkdir(base);
+    for (let i = 0; i < 30; i += 1) await fsp.mkdir(path.join(base, `d${i}`));
+    const { walkTree } = sftpService.__testing;
+    await expect(walkTree(sftp, `${HOME}/tree`, { maxFiles: 100, maxBytes: 1e9, maxEntries: 20 })).rejects.toMatchObject({
+      code: 'ZIP_LIMIT_EXCEEDED',
+    });
+    await fsp.mkdir(path.join(base, 'a/b/c/d/e'), { recursive: true });
+    await expect(walkTree(sftp, `${HOME}/tree`, { maxFiles: 100, maxBytes: 1e9, maxDepth: 3 })).rejects.toMatchObject({
+      code: 'ZIP_LIMIT_EXCEEDED',
+    });
+
+    // A listing that claims a link is a folder (as a stat-ing server might).
+    const loop = path.join(root, HOME, 'loop');
+    await fsp.mkdir(loop);
+    await fsp.writeFile(path.join(loop, 'f.txt'), 'f');
+    await fsp.symlink(loop, path.join(loop, 'again'));
+    const lying = new FakeSftp(root, { home: HOME });
+    const realReaddir = lying.readdir.bind(lying);
+    lying.readdir = (p, cb) =>
+      realReaddir(p, (err, items) => {
+        if (err) return cb(err);
+        cb(undefined, items.map((it) => (it.filename === 'again' ? { ...it, attrs: { ...it.attrs, mode: 0o040755 } } : it)));
+      });
+    const walk = await walkTree(lying, `${HOME}/loop`, { maxFiles: 100, maxBytes: 1e9 });
+    expect(walk.files.map((f) => f.rel)).toEqual(['f.txt']);
+    expect(walk.skipped).toEqual([{ path: 'again', reason: 'symbolic link (not followed)' }]);
+    await fsp.rm(root, { recursive: true, force: true });
+  });
+
+  live('the walk takes a transfer slot, and the download reuses the walk done at ticket time', async () => {
+    const s = await openSession('DOWNLOAD');
+    const base = s.local(`${HOME}/z`);
+    await fsp.mkdir(path.join(base, 'sub'), { recursive: true });
+    await fsp.writeFile(path.join(base, 'sub/a.txt'), 'a');
+    await auth(request(app).get(`${api(s)}/files`)); // opens the session's file state
+    const st = () => sftpService.__testing.states.get(s.id);
+
+    // All three slots busy: a zip ticket can't start walking.
+    const keys = [Symbol('a'), Symbol('b'), Symbol('c')];
+    for (const k of keys) st().active.set(k, 1);
+    const busy = await auth(request(app).post(`${api(s)}/files/download-ticket`)).send({ path: 'z', kind: 'zip' });
+    expect(busy.status).toBe(429);
+    expect(busy.body.error.code).toBe('TOO_MANY_TRANSFERS');
+    for (const k of keys) st().active.delete(k);
+
+    const t = await auth(request(app).post(`${api(s)}/files/download-ticket`)).send({ path: 'z', kind: 'zip' });
+    expect(t.status).toBe(200);
+    const readdirs = s.sftp.calls.filter((c) => c === 'readdir').length;
+    const res = await request(app).get(t.body.data.url).buffer(true).parse(binary);
+    expect(res.status).toBe(200);
+    expect(new AdmZip(res.body).readAsText('z/sub/a.txt')).toBe('a');
+    expect(s.sftp.calls.filter((c) => c === 'readdir').length).toBe(readdirs);
+    // Each zip GET is a whole download: audited every time.
+    await request(app).get(t.body.data.url).buffer(true).parse(binary);
+    await new Promise((r) => setTimeout(r, 50));
+    const rows = await prisma.auditLog.findMany({ where: { orgId: org.id, action: 'session.file.download_zip', resourceId: s.id } });
+    expect(rows).toHaveLength(2);
+    const session = await prisma.session.findUnique({ where: { id: s.id } });
+    expect(session.metadata.fileTransfers).toHaveLength(1);
+  });
+
+  live('download-ticket is rate limited per user', async () => {
+    const third = await createTestUser(org.id, { role: 'member', name: 'Ticket Hammer' });
+    const thirdJwt = generateAccessToken({ userId: third.id, orgId: org.id });
+    const s = await openSession('DOWNLOAD', { owner: third });
+    await fsp.writeFile(s.local(`${HOME}/x.txt`), 'x');
+    let last;
+    for (let i = 0; i < 61; i += 1) {
+      last = await auth(request(app).post(`${api(s)}/files/download-ticket`), thirdJwt).send({ path: 'x.txt' });
+    }
+    expect(last.status).toBe(429);
+    expect(last.headers['retry-after']).toBeDefined();
+  }, 30000);
+});
+
+describe('download limits and audit at serve time (#4, INFO)', () => {
+  live('a file that grew past the size cap after the ticket is refused at download', async () => {
+    const s = await openSession('DOWNLOAD');
+    await fsp.writeFile(s.local(`${HOME}/grow.log`), 'x'.repeat(100));
+    const t = await auth(request(app).post(`${api(s)}/files/download-ticket`)).send({ path: 'grow.log' });
+    expect(t.status).toBe(200);
+    await updateFileTransferSettings(org.id, { maxBytes: 50 });
+    try {
+      const res = await request(app).get(t.body.data.url);
+      expect(res.status).toBe(413);
+      expect(res.body.error.code).toBe('FILE_TOO_LARGE');
+      expect((await lastAudit('session.file.download.denied', s.id)).metadata).toMatchObject({ reason: 'FILE_TOO_LARGE' });
+    } finally {
+      await updateFileTransferSettings(org.id, { maxBytes: 10 * 1024 * MIB });
+    }
+  });
+
+  test('ifRangeMatches: strong comparison for tags, exact match for dates', () => {
+    const v = { etag: 'W/"10-20"', lastModified: 'Mon, 21 Dec 2026 10:00:00 GMT' };
+    expect(sftpService.ifRangeMatches(undefined, v)).toBe(true);
+    expect(sftpService.ifRangeMatches('W/"10-20"', v)).toBe(false);
+    expect(sftpService.ifRangeMatches('"10-20"', v)).toBe(false);
+    expect(sftpService.ifRangeMatches('Mon, 21 Dec 2026 10:00:00 GMT', v)).toBe(true);
+    expect(sftpService.ifRangeMatches('Mon, 21 Dec 2026 10:00:01 GMT', v)).toBe(false);
+    expect(sftpService.ifRangeMatches('"abc"', { etag: '"abc"', lastModified: null })).toBe(true);
+  });
+});
+
+describe('target refusals are audited as .denied (#10)', () => {
+  live('ALREADY_EXISTS, NOT_EMPTY, IS_A_DIRECTORY and permission denied', async () => {
+    const s = await openSession('FULL');
+    await fsp.mkdir(s.local(`${HOME}/full/inner`), { recursive: true });
+    await fsp.writeFile(s.local(`${HOME}/f.txt`), 'f');
+
+    await auth(request(app).post(`${api(s)}/files/mkdir`)).send({ path: 'full' });
+    expect((await lastAudit('session.file.mkdir.denied', s.id)).metadata).toMatchObject({ reason: 'ALREADY_EXISTS', path: `${HOME}/full` });
+    await auth(request(app).delete(`${api(s)}/files`)).query({ path: 'full' });
+    expect((await lastAudit('session.file.delete.denied', s.id)).metadata).toMatchObject({ reason: 'NOT_EMPTY', path: `${HOME}/full` });
+    await auth(request(app).post(`${api(s)}/files/rename`)).send({ from: 'f.txt', to: 'full', overwrite: true });
+    expect((await lastAudit('session.file.rename.denied', s.id)).metadata).toMatchObject({ reason: 'IS_A_DIRECTORY' });
+    await auth(request(app).post(`${api(s)}/files/uploads`)).send({ path: 'f.txt', size: 1 });
+    expect((await lastAudit('session.file.upload.denied', s.id)).metadata).toMatchObject({ reason: 'ALREADY_EXISTS', path: `${HOME}/f.txt` });
+
+    if (process.getuid?.() === 0) return; // root ignores permissions
+    await fsp.chmod(s.local(`${HOME}/full`), 0o500);
+    try {
+      const res = await auth(request(app).delete(`${api(s)}/files`)).query({ path: 'full/inner' });
+      expect(res.body.error.code).toBe('SFTP_PERMISSION_DENIED');
+      expect((await lastAudit('session.file.delete.denied', s.id)).metadata).toMatchObject({ reason: 'SFTP_PERMISSION_DENIED' });
+    } finally {
+      await fsp.chmod(s.local(`${HOME}/full`), 0o755);
+    }
+  });
+
+  live('mutations are rate limited per user', async () => {
+    const fourth = await createTestUser(org.id, { role: 'member', name: 'Mkdir Hammer' });
+    const fourthJwt = generateAccessToken({ userId: fourth.id, orgId: org.id });
+    const s = await openSession('FULL', { owner: fourth });
+    let last;
+    for (let i = 0; i < 121; i += 1) {
+      last = await auth(request(app).post(`${api(s)}/files/mkdir`), fourthJwt).send({ path: `m${i}` });
+    }
+    expect(last.status).toBe(429);
+  }, 60000);
 });
 
 // ---------------------------------------------------------------------------

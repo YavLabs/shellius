@@ -58,6 +58,11 @@ describe('fileTransfer helpers', () => {
     expect(fileErrorMessage(apiErr(413, 'ZIP_LIMIT_EXCEEDED'))).toMatch(/zip/i);
     expect(fileErrorMessage(apiErr(404, 'SESSION_NOT_FOUND'))).toMatch(/ended/i);
     expect(fileErrorMessage({ code: 'MANIFEST_MISMATCH' })).toMatch(/integrity/i);
+    // Codes added by the 2.2.0 security review.
+    expect(fileErrorMessage(apiErr(403, 'SFTP_PERMISSION_DENIED'))).toMatch(/permission denied/i);
+    expect(fileErrorMessage(apiErr(409, 'CHUNK_CONFLICT'))).toMatch(/changed/i);
+    expect(fileErrorMessage(apiErr(409, 'UPLOAD_COMPLETING'))).toMatch(/finishing/i);
+    expect(fileErrorMessage(apiErr(429, 'CHUNK_IN_PROGRESS'))).toMatch(/still being received/i);
     expect(fileErrorMessage(apiErr(500, 'SOMETHING_NEW', 'Boom'))).toBe('Boom');
     expect(fileErrorMessage({ code: 'ERR_NETWORK', message: 'Network Error' })).toMatch(/network/i);
   });

@@ -7,8 +7,18 @@
  * against the live test DB (dbReachable skip pattern, see testDbHelper.js).
  */
 
+import express from 'express';
+import request from 'supertest';
 import prisma from '../../config/db.js';
-import { submit, review, getAccessIntent, getAccessIntentsBulk } from '../accessRequestService.js';
+import approvalsRouter from '../../routes/approvals.js';
+import accessRequestsRouter from '../../routes/accessRequests.js';
+import errorHandler from '../../middleware/errorHandler.js';
+import { generateAccessToken } from '../../utils/jwt.js';
+import * as inviteService from '../inviteService.js';
+import { buildActions } from '../notify/chatDispatch.js';
+import { render as renderApprovalEmail } from '../../email/templates/accessRequestApprovalNeeded.js';
+import { submit, review, getAccessIntent, getAccessIntentsBulk, submittedChatFields, generateSshCredentials } from '../accessRequestService.js';
+import { generateCaKeyPair } from '../caService.js';
 import {
   fileTransferSettingsFromSettings,
   getFileTransferSettings,
@@ -28,7 +38,8 @@ describe('effectiveMode — policy narrowed by the request', () => {
     ['DOWNLOAD_ONLY', { uploadRequested: false }, 'DOWNLOAD'],
     ['UPLOAD_ON_REQUEST', { uploadRequested: false }, 'DOWNLOAD'],
     ['UPLOAD_ON_REQUEST', { uploadRequested: true, reviewed: false }, 'FULL'],
-    ['UPLOAD_ON_REQUEST', { uploadRequested: true, reviewed: true }, 'FULL'],
+    // A reviewed approval grants upload only when the approver said so.
+    ['UPLOAD_ON_REQUEST', { uploadRequested: true, reviewed: true }, 'DOWNLOAD'],
     ['UPLOAD_ON_REQUEST', { uploadRequested: true, reviewed: true, allowUpload: true }, 'FULL'],
     ['UPLOAD_ON_REQUEST', { uploadRequested: true, reviewed: true, allowUpload: false }, 'DOWNLOAD'],
     ['UPLOAD_ON_REQUEST', { uploadRequested: false, reviewed: true, allowUpload: true }, 'DOWNLOAD'],
@@ -228,11 +239,17 @@ describe('file transfer mode through submit / review / intents (live DB)', () =>
     expect(audit.metadata).toMatchObject({ fileUploadRequested: true, fileTransferMode: 'DOWNLOAD' });
     await prisma.accessRequest.update({ where: { id: pending.id }, data: { status: 'REVOKED' } });
 
-    // Email link / chat button: no allowUpload → upload as requested.
+    // Email link / chat button with no explicit choice: download only.
     const again = await ask(servers.reviewed, true);
-    const asRequested = await review({ requestId: again.id, reviewerId: manager.id, decision: 'approve', via: 'email_token' });
-    expect(asRequested.fileTransferMode).toBe('FULL');
+    const silent = await review({ requestId: again.id, reviewerId: manager.id, decision: 'approve', via: 'email_token' });
+    expect(silent.fileTransferMode).toBe('DOWNLOAD');
     await prisma.accessRequest.update({ where: { id: again.id }, data: { status: 'REVOKED' } });
+
+    // Only an explicit "with upload" grants it.
+    const third = await ask(servers.reviewed, true);
+    const withUpload = await review({ requestId: third.id, reviewerId: manager.id, decision: 'approve', allowUpload: true, via: 'slack' });
+    expect(withUpload.fileTransferMode).toBe('FULL');
+    await prisma.accessRequest.update({ where: { id: third.id }, data: { status: 'REVOKED' } });
 
     // allowUpload: true can't widen a request that never asked for upload.
     const notAsked = await ask(servers.reviewed, false);
@@ -274,5 +291,244 @@ describe('file transfer mode through submit / review / intents (live DB)', () =>
     expect(await getFileTransferSettings(org.id)).toEqual(next);
     const row = await prisma.organization.findUnique({ where: { id: org.id } });
     expect(row.settings.access).toEqual({ prodBypassEnabled: false });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Approvals outside the web review UI default to NO upload (review #5)
+// ---------------------------------------------------------------------------
+
+describe('chat / email / token-link approvals: upload only when chosen explicitly', () => {
+  test('chat buttons: a plain Approve, plus "Approve with upload" only when upload was requested', async () => {
+    const asked = await buildActions({
+      orgId: 'o',
+      event: { key: 'access_request.submitted' },
+      context: { accessRequestId: 'r1', environment: 'dev', fileUploadRequested: true },
+    });
+    expect(asked.map((a) => [a.label, a.value])).toEqual([
+      ['Approve without upload', 'approve:r1'],
+      ['Approve with upload', 'approve_upload:r1'],
+      ['Deny', 'deny:r1'],
+    ]);
+    const plain = await buildActions({
+      orgId: 'o',
+      event: { key: 'access_request.submitted' },
+      context: { accessRequestId: 'r2', environment: 'dev' },
+    });
+    expect(plain.map((a) => a.value)).toEqual(['approve:r2', 'deny:r2']);
+  });
+
+  test('the chat message says upload was requested', () => {
+    const base = { requester: { name: 'A' }, server: { hostname: 'h', environment: 'dev' }, requestedPrincipal: 'u', reason: 'r' };
+    const asked = submittedChatFields({ ...base, fileUploadRequested: true });
+    expect(asked.find((f) => f.label === 'Upload requested')?.value).toMatch(/Approve with upload/);
+    expect(submittedChatFields(base).some((f) => f.label === 'Upload requested')).toBe(false);
+  });
+
+  test('the approval email says upload was requested, and what Approve does', () => {
+    const base = {
+      approverName: 'B',
+      requesterName: 'A',
+      serverHostname: 'h',
+      environment: 'dev',
+      reason: 'r',
+      approveUrl: 'https://x.test/a',
+      rejectUrl: 'https://x.test/r',
+    };
+    const asked = renderApprovalEmail({ ...base, uploadRequested: true });
+    expect(asked.html).toContain('Upload requested:');
+    expect(asked.html).toContain('Approve with upload');
+    expect(asked.text).toContain('Upload requested: Yes');
+    const plain = renderApprovalEmail(base);
+    expect(plain.html).not.toContain('Upload requested');
+    expect(plain.text).not.toContain('Upload requested');
+  });
+
+  let reachable = false;
+  let org;
+  let customer;
+  let manager;
+  let member;
+  let srv;
+  const app = express();
+  app.use(express.json());
+  app.use('/api/approvals', approvalsRouter);
+  app.use('/api/access-requests', accessRequestsRouter);
+  app.use(errorHandler);
+
+  beforeAll(async () => {
+    reachable = await dbReachable();
+    if (!reachable) return;
+    org = await createTestOrg();
+    customer = await prisma.customer.create({ data: { orgId: org.id, name: 'FT5 Co', slug: `ft5-${Date.now()}` } });
+    manager = await createTestUser(org.id, { role: 'manager', name: 'FT5 Manager' });
+    member = await createTestUser(org.id, { role: 'member', name: 'FT5 Member', data: { managerId: manager.id } });
+    srv = await prisma.server.create({
+      data: {
+        orgId: org.id,
+        customerId: customer.id,
+        hostname: 'ft5.internal',
+        ipAddress: '10.55.0.1',
+        environment: 'dev',
+        protocol: 'ssh',
+        sshUser: 'ubuntu',
+        provisionStatus: 'provisioned',
+      },
+    });
+    await prisma.accessPolicy.create({
+      data: {
+        orgId: org.id,
+        name: 'ft5',
+        effect: 'ALLOW',
+        targetServerIds: [srv.id],
+        allowedPrincipals: [],
+        maxSessionDuration: 3600,
+        requireApproval: true,
+        autoApprove: false,
+        priority: 10,
+        fileTransfer: 'UPLOAD_ON_REQUEST',
+        subjects: { create: [{ subjectType: 'USER', subjectId: member.id }] },
+      },
+    });
+  });
+
+  afterAll(async () => {
+    if (!reachable || !org) return;
+    await prisma.notification.deleteMany({ where: { orgId: org.id } });
+    await prisma.auditLog.deleteMany({ where: { orgId: org.id } });
+    await prisma.accessRequestApprover.deleteMany({ where: { request: { orgId: org.id } } });
+    await prisma.accessRequest.deleteMany({ where: { orgId: org.id } });
+    await prisma.policySubject.deleteMany({ where: { policy: { orgId: org.id } } });
+    await prisma.accessPolicy.deleteMany({ where: { orgId: org.id } });
+    await prisma.server.deleteMany({ where: { orgId: org.id } });
+    await prisma.customer.deleteMany({ where: { orgId: org.id } });
+    await cleanupOrg(org.id);
+  });
+
+  const pending = async () => {
+    const ar = await submit({
+      orgId: org.id,
+      requesterId: member.id,
+      serverId: srv.id,
+      reason: 'Push the hotfix build',
+      requestedDuration: 3600,
+      callerRole: 'member',
+      fileUploadRequested: true,
+    });
+    expect(ar.status).toBe('PENDING');
+    return ar;
+  };
+  const retire = (ar) => prisma.accessRequest.update({ where: { id: ar.id }, data: { status: 'REVOKED' } });
+  const tokenFor = async (ar) =>
+    (await inviteService.createResourceToken(manager.id, inviteService.TOKEN_TYPES.ACCESS_APPROVAL, ar.id, 24)).rawToken;
+
+  test('token page: plain approve = download only; approve with upload = FULL; summary says upload was requested', async () => {
+    if (!reachable) return;
+    const a = await pending();
+    const t1 = await tokenFor(a);
+    const peek = await request(app).get(`/api/approvals/${t1}`);
+    expect(peek.body.data.request.fileUploadRequested).toBe(true);
+    const r1 = await request(app).post(`/api/approvals/${t1}`).send({ decision: 'approve' });
+    expect(r1.status).toBe(200);
+    expect((await prisma.accessRequest.findUnique({ where: { id: a.id } })).fileTransferMode).toBe('DOWNLOAD');
+    await retire(a);
+
+    const b = await pending();
+    const t2 = await tokenFor(b);
+    const r2 = await request(app).post(`/api/approvals/${t2}`).send({ decision: 'approve', allowUpload: true });
+    expect(r2.status).toBe(200);
+    expect((await prisma.accessRequest.findUnique({ where: { id: b.id } })).fileTransferMode).toBe('FULL');
+    await retire(b);
+  });
+
+  test('web review route keeps its contract: omitted = as requested, false = without upload', async () => {
+    if (!reachable) return;
+    const jwt = generateAccessToken({ userId: manager.id, orgId: org.id });
+    const a = await pending();
+    const r1 = await request(app).patch(`/api/access-requests/${a.id}/review`).set('Authorization', `Bearer ${jwt}`).send({ decision: 'approve' });
+    expect(r1.status).toBe(200);
+    expect(r1.body.data.accessRequest.fileTransferMode).toBe('FULL');
+    await retire(a);
+    const b = await pending();
+    const r2 = await request(app)
+      .patch(`/api/access-requests/${b.id}/review`)
+      .set('Authorization', `Bearer ${jwt}`)
+      .send({ decision: 'approve', allowUpload: false });
+    expect(r2.body.data.accessRequest.fileTransferMode).toBe('DOWNLOAD');
+    await retire(b);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The CLI verifies the server's host key against the backend's pin (#7)
+// ---------------------------------------------------------------------------
+
+describe('ssh-credentials carry the pinned host key', () => {
+  let reachable = false;
+  let org;
+  let member;
+  let srv;
+
+  beforeAll(async () => {
+    reachable = await dbReachable();
+    if (!reachable) return;
+    org = await createTestOrg();
+    await generateCaKeyPair(org.id, 'test-ca');
+    const customer = await prisma.customer.create({ data: { orgId: org.id, name: 'HK Co', slug: `hk-${Date.now()}` } });
+    member = await createTestUser(org.id, { role: 'member', name: 'HK Member' });
+    srv = await prisma.server.create({
+      data: {
+        orgId: org.id,
+        customerId: customer.id,
+        hostname: 'hk.internal',
+        ipAddress: '10.66.0.1',
+        environment: 'dev',
+        protocol: 'ssh',
+        sshUser: 'ubuntu',
+        provisionStatus: 'provisioned',
+      },
+    });
+  });
+
+  afterAll(async () => {
+    if (!reachable || !org) return;
+    await prisma.auditLog.deleteMany({ where: { orgId: org.id } });
+    await prisma.accessRequest.updateMany({ where: { orgId: org.id }, data: { certificateId: null } });
+    await prisma.certificate.deleteMany({ where: { orgId: org.id } });
+    await prisma.accessRequest.deleteMany({ where: { orgId: org.id } });
+    await prisma.caKeyPair.deleteMany({ where: { orgId: org.id } });
+    await prisma.server.deleteMany({ where: { orgId: org.id } });
+    await prisma.customer.deleteMany({ where: { orgId: org.id } });
+    await cleanupOrg(org.id);
+  });
+
+  test('null before the server is pinned, the pin afterwards', async () => {
+    if (!reachable) return;
+    const ar = await prisma.accessRequest.create({
+      data: {
+        orgId: org.id,
+        requesterId: member.id,
+        serverId: srv.id,
+        reason: 'r',
+        requestedPrincipal: 'ubuntu',
+        requestedDuration: 3600,
+        protocol: 'SSH',
+        status: 'APPROVED',
+        approvedAt: new Date(),
+        expiresAt: new Date(Date.now() + 3600_000),
+      },
+    });
+    const before = await generateSshCredentials({ requestId: ar.id, callerId: member.id });
+    expect(before).toMatchObject({ hostKeyFingerprint: null, hostKeyAlgorithm: null });
+
+    await prisma.server.update({
+      where: { id: srv.id },
+      data: { hostKeyFingerprint: 'SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG', hostKeyAlgorithm: 'ssh-ed25519', hostKeyPinnedAt: new Date() },
+    });
+    const after = await generateSshCredentials({ requestId: ar.id, callerId: member.id });
+    expect(after).toMatchObject({
+      hostKeyFingerprint: 'SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG',
+      hostKeyAlgorithm: 'ssh-ed25519',
+    });
   });
 });

@@ -49,6 +49,20 @@ import { log as auditLog } from './auditService.js';
 const finishedAsync = promisify(finished);
 
 export const MAX_CONCURRENT_TRANSFERS = 3;
+// Chunk PUTs that may be receiving a body at once: per upload (the browser
+// sends three), and per user across all of their sessions. Refused with 429
+// before a single body byte is read, so parallel PUTs can't pile up memory.
+export const MAX_CHUNKS_IN_FLIGHT_PER_UPLOAD = 4;
+export const MAX_CHUNKS_IN_FLIGHT_PER_USER = 8;
+// Unfinished uploads per session (each holds an open SFTP handle).
+export const MAX_OPEN_UPLOADS_PER_SESSION = 64;
+// A part file with no upload state is only swept once it is this old.
+export const STALE_PART_MIN_AGE_MS = 24 * 60 * 60 * 1000;
+// Zip pre-walk bounds beyond zipMaxFiles: everything visited (folders,
+// links, skipped entries) and how deep it may go.
+export const ZIP_MAX_DEPTH = 64;
+const ZIP_EXTRA_ENTRIES = 10000;
+const ZIP_WALK_CACHE_PER_SESSION = 4;
 export const UPLOAD_TTL_SECONDS = 24 * 60 * 60;
 export const TICKET_TTL_SECONDS = 10 * 60;
 const FILE_TRANSFERS_CAP = 500; // Session.metadata.fileTransfers
@@ -88,18 +102,56 @@ export const ACTIONS = {
  * sessionId -> {
  *   sftpPromise, home,
  *   active: Map<key, refcount>  — transfers holding one of the 3 slots,
- *   uploads: Set<uploadId>, tickets: Set<ticket>
+ *   uploads: Map<uploadId, UploadLive>, tickets: Map<ticket, expiresAtMs>,
+ *   zipWalks: Map<ticket, walk> — the pre-walk done when a zip ticket was minted
  * }
+ *
+ * UploadLive = { createdAt, inflight:Set<index>, completing, handle, handleSftp }
  */
 const states = new Map();
+
+/** userId -> chunk PUTs currently receiving a body (all sessions). */
+const userChunksInFlight = new Map();
 
 function stateFor(sessionId) {
   let st = states.get(sessionId);
   if (!st) {
-    st = { sftpPromise: null, home: null, active: new Map(), uploads: new Set(), tickets: new Set() };
+    st = { sftpPromise: null, home: null, active: new Map(), uploads: new Map(), tickets: new Map(), zipWalks: new Map() };
     states.set(sessionId, st);
   }
   return st;
+}
+
+function uploadLive(st, uploadId) {
+  let u = st.uploads.get(uploadId);
+  if (!u) {
+    u = { createdAt: Date.now(), inflight: new Set(), completing: false, handle: null, handleSftp: null };
+    st.uploads.set(uploadId, u);
+  }
+  return u;
+}
+
+/** Forget in-memory uploads/tickets whose Redis state has certainly expired. */
+function pruneState(st) {
+  const now = Date.now();
+  for (const [ticket, expiresAt] of st.tickets) {
+    if (expiresAt <= now) {
+      st.tickets.delete(ticket);
+      st.zipWalks.delete(ticket);
+    }
+  }
+  for (const [uploadId, u] of st.uploads) {
+    if (now - u.createdAt > UPLOAD_TTL_SECONDS * 1000 && u.inflight.size === 0) st.uploads.delete(uploadId);
+  }
+}
+
+function sessionGone() {
+  return new ApiError(404, 'Session not found', { code: 'SESSION_NOT_FOUND' });
+}
+
+/** After any await: the hub session may have ended meanwhile. */
+function assertLive(rec) {
+  if (rec.ended) throw sessionGone();
 }
 
 /**
@@ -425,6 +477,23 @@ export function parseRange(header, size) {
   return { start, end };
 }
 
+/**
+ * RFC 9110 13.1.5 If-Range: an entity tag must match by STRONG comparison —
+ * so a weak tag (ours is weak: size + mtime in seconds can't promise
+ * byte-identical content) never matches — and an HTTP-date must equal
+ * Last-Modified exactly. Anything else means "send the whole thing".
+ * @returns {boolean} true when a Range may be honoured
+ */
+export function ifRangeMatches(header, { etag, lastModified }) {
+  if (header === undefined || header === null || header === '') return true;
+  const value = String(header).trim();
+  if (value.startsWith('"') || value.startsWith('W/')) {
+    if (value.startsWith('W/') || !etag || etag.startsWith('W/')) return false;
+    return value === etag;
+  }
+  return !!lastModified && value === lastModified;
+}
+
 // ---------------------------------------------------------------------------
 // Context: ownership, mode, kill switch — on every call
 // ---------------------------------------------------------------------------
@@ -454,6 +523,24 @@ function audit(rec, owner, action, metadata = {}) {
     ipAddress: owner?.ip ?? null,
     userAgent: owner?.userAgent ?? undefined,
   });
+}
+
+/**
+ * Refusals that come from the target itself (its permissions, a name that is
+ * already taken, a folder that isn't empty, a type clash) rather than from
+ * Shellius's own mode checks — audited as `<action>.denied` just the same.
+ */
+const TARGET_DENIAL_CODES = new Set(['SFTP_PERMISSION_DENIED', 'ALREADY_EXISTS', 'NOT_EMPTY', 'IS_A_DIRECTORY', 'NOT_A_DIRECTORY']);
+
+async function withDenialAudit(rec, owner, action, meta, fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err instanceof ApiError && TARGET_DENIAL_CODES.has(err.code)) {
+      await audit(rec, owner, `${action}.denied`, { ...meta, reason: err.code }).catch(() => {});
+    }
+    throw err;
+  }
 }
 
 /**
@@ -576,7 +663,7 @@ export async function list(sessionId, owner, { path } = {}) {
     const partMatch = PART_RE.exec(name);
     if (partMatch) {
       // Shellius's own in-progress uploads: never shown.
-      parts.push({ path: full, uploadId: partMatch[1] });
+      parts.push({ path: full, uploadId: partMatch[1], attrs: item.attrs });
       continue;
     }
     const entry = toEntry(full, item.attrs);
@@ -588,7 +675,7 @@ export async function list(sessionId, owner, { path } = {}) {
   }
   entries.sort(compareEntries);
 
-  if (mode === 'FULL' && parts.length) sweepStaleParts(rec, sftp, parts);
+  if (mode === 'FULL' && parts.length) sweepStaleParts(rec, owner, sftp, parts);
 
   return {
     path: dir,
@@ -602,17 +689,33 @@ export async function list(sessionId, owner, { path } = {}) {
 /**
  * Part files whose upload no longer exists in Redis (abandoned before a
  * restart, or by a session that ended without reaching the cleanup) are
- * deleted the next time someone with upload rights lists that folder.
- * Fire and forget: the listing never waits on it.
+ * deleted the next time someone with upload rights lists that folder — but
+ * only regular files untouched for STALE_PART_MIN_AGE_MS (an upload's state
+ * lives at most that long, and a user's own file that merely looks like a
+ * part file is left alone unless it is that old), and each deletion is
+ * audited. Fire and forget: the listing never waits on it.
  */
-function sweepStaleParts(rec, sftp, parts) {
+function sweepStaleParts(rec, owner, sftp, parts) {
   (async () => {
-    for (const { path, uploadId } of parts) {
+    const cutoff = Date.now() - STALE_PART_MIN_AGE_MS;
+    for (const { path, uploadId, attrs } of parts) {
+      if (typeOf(attrs?.mode) !== 'file') continue;
+      if (!attrs.mtime || attrs.mtime * 1000 > cutoff) continue;
       if (await redis.exists(UPLOAD_KEY(uploadId))) continue;
-      await call(sftp, 'unlink', path).then(
-        () => logger.info('sftpService: removed stale part file', { sessionId: rec.id, uploadId }),
-        () => {}
-      );
+      try {
+        await call(sftp, 'unlink', path);
+      } catch {
+        continue;
+      }
+      logger.info('sftpService: removed stale part file', { sessionId: rec.id, uploadId });
+      await audit(rec, owner, ACTIONS.delete, {
+        path,
+        type: 'file',
+        size: Number(attrs.size) || 0,
+        uploadId,
+        reason: 'STALE_PART_FILE',
+        automatic: true,
+      }).catch(() => {});
     }
   })().catch(() => {});
 }
@@ -632,14 +735,16 @@ export async function stat(sessionId, owner, { path } = {}) {
 export async function mkdir(sessionId, owner, { path }) {
   const { rec, sftp, home } = await context(sessionId, owner, { need: 'FULL', action: ACTIONS.mkdir, auditMeta: { path } });
   const target = resolvePath(path, home);
-  if (await lstatOrNull(sftp, target)) {
-    throw new ApiError(409, `Already exists: ${target}`, { code: 'ALREADY_EXISTS' });
-  }
-  try {
-    await call(sftp, 'mkdir', target);
-  } catch (err) {
-    throw sftpError(err, target, { failure: new ApiError(409, `Could not create ${target}`, { code: 'ALREADY_EXISTS' }) });
-  }
+  await withDenialAudit(rec, owner, ACTIONS.mkdir, { path: target }, async () => {
+    if (await lstatOrNull(sftp, target)) {
+      throw new ApiError(409, `Already exists: ${target}`, { code: 'ALREADY_EXISTS' });
+    }
+    try {
+      await call(sftp, 'mkdir', target);
+    } catch (err) {
+      throw sftpError(err, target, { failure: new ApiError(409, `Could not create ${target}`, { code: 'ALREADY_EXISTS' }) });
+    }
+  });
   await audit(rec, owner, ACTIONS.mkdir, { path: target });
   return { entry: await entryFor(sftp, target) };
 }
@@ -671,19 +776,22 @@ export async function rename(sessionId, owner, { from, to, overwrite = false }) 
   });
   const src = resolvePath(from, home);
   const dst = resolvePath(to, home);
-  if (!(await lstatOrNull(sftp, src))) throw new ApiError(404, `No such file or folder: ${src}`, { code: 'PATH_NOT_FOUND' });
-  const existing = src === dst ? null : await lstatOrNull(sftp, dst);
-  if (existing && !overwrite) throw new ApiError(409, `Already exists: ${dst}`, { code: 'ALREADY_EXISTS' });
-  if (existing && typeOf(existing.mode) === 'dir') {
-    throw new ApiError(400, `Cannot replace a folder: ${dst}`, { code: 'IS_A_DIRECTORY' });
-  }
-  if (src !== dst) {
-    try {
-      await moveInto(sftp, src, dst, { overwrite, targetExists: !!existing });
-    } catch (err) {
-      throw sftpError(err, dst, { failure: new ApiError(409, `Could not move to ${dst}`, { code: 'ALREADY_EXISTS' }) });
+  const existing = await withDenialAudit(rec, owner, ACTIONS.rename, { from: src, to: dst }, async () => {
+    if (!(await lstatOrNull(sftp, src))) throw new ApiError(404, `No such file or folder: ${src}`, { code: 'PATH_NOT_FOUND' });
+    const found = src === dst ? null : await lstatOrNull(sftp, dst);
+    if (found && !overwrite) throw new ApiError(409, `Already exists: ${dst}`, { code: 'ALREADY_EXISTS' });
+    if (found && typeOf(found.mode) === 'dir') {
+      throw new ApiError(400, `Cannot replace a folder: ${dst}`, { code: 'IS_A_DIRECTORY' });
     }
-  }
+    if (src !== dst) {
+      try {
+        await moveInto(sftp, src, dst, { overwrite, targetExists: !!found });
+      } catch (err) {
+        throw sftpError(err, dst, { failure: new ApiError(409, `Could not move to ${dst}`, { code: 'ALREADY_EXISTS' }) });
+      }
+    }
+    return found;
+  });
   await audit(rec, owner, ACTIONS.rename, { from: src, to: dst, overwrite: !!existing });
   return { entry: await entryFor(sftp, dst) };
 }
@@ -692,21 +800,25 @@ export async function rename(sessionId, owner, { from, to, overwrite = false }) 
 export async function remove(sessionId, owner, { path }) {
   const { rec, sftp, home } = await context(sessionId, owner, { need: 'FULL', action: ACTIONS.delete, auditMeta: { path } });
   const target = resolvePath(path, home);
-  const attrs = await lstatOrNull(sftp, target);
-  if (!attrs) throw new ApiError(404, `No such file or folder: ${target}`, { code: 'PATH_NOT_FOUND' });
+  const attrs = await withDenialAudit(rec, owner, ACTIONS.delete, { path: target }, async () => {
+    const found = await lstatOrNull(sftp, target);
+    if (!found) throw new ApiError(404, `No such file or folder: ${target}`, { code: 'PATH_NOT_FOUND' });
+    const kind = typeOf(found.mode);
+    try {
+      if (kind === 'dir') await call(sftp, 'rmdir', target);
+      else await call(sftp, 'unlink', target);
+    } catch (err) {
+      // OpenSSH answers a non-empty rmdir with a bare FAILURE.
+      throw sftpError(err, target, {
+        failure:
+          kind === 'dir'
+            ? new ApiError(409, `Folder is not empty: ${target}`, { code: 'NOT_EMPTY' })
+            : new ApiError(409, `Could not delete ${target}`, { code: 'SFTP_FAILURE' }),
+      });
+    }
+    return found;
+  });
   const type = typeOf(attrs.mode);
-  try {
-    if (type === 'dir') await call(sftp, 'rmdir', target);
-    else await call(sftp, 'unlink', target);
-  } catch (err) {
-    // OpenSSH answers a non-empty rmdir with a bare FAILURE.
-    throw sftpError(err, target, {
-      failure:
-        type === 'dir'
-          ? new ApiError(409, `Folder is not empty: ${target}`, { code: 'NOT_EMPTY' })
-          : new ApiError(409, `Could not delete ${target}`, { code: 'SFTP_FAILURE' }),
-    });
-  }
   await audit(rec, owner, ACTIONS.delete, { path: target, type, size: Number(attrs.size) || 0 });
   return { path: target };
 }
@@ -739,12 +851,54 @@ async function loadUpload(rec, uploadId) {
     chunkCount: Number(raw.chunkCount),
     overwrite: raw.overwrite === '1',
     createdAt: Number(raw.createdAt),
+    completing: raw.completing === '1',
   };
+}
+
+async function closeUploadHandle(u) {
+  if (!u?.handle) return;
+  const { handle, handleSftp } = u;
+  u.handle = null;
+  u.handleSftp = null;
+  await closeHandle(handleSftp, handle);
 }
 
 async function dropUploadState(sessionId, uploadId) {
   await redis.del(UPLOAD_KEY(uploadId), CHUNKS_KEY(uploadId)).catch(() => {});
-  states.get(sessionId)?.uploads.delete(uploadId);
+  const st = states.get(sessionId);
+  const u = st?.uploads.get(uploadId);
+  st?.uploads.delete(uploadId);
+  await closeUploadHandle(u);
+}
+
+/**
+ * The part file's write handle. Normally the one opened with O_EXCL when the
+ * upload was created, kept for the upload's life, so nobody who can write to
+ * that folder can swap the part file for a symlink between chunks and have
+ * our writes land in another file. Only if the SFTP channel was reopened is
+ * it opened again — and then only after lstat says it is still a regular
+ * file (never a link).
+ */
+async function partHandle(sftp, u, meta) {
+  if (u.handle && u.handleSftp === sftp) return u.handle;
+  if (u.handle) {
+    u.handle = null; // belonged to a closed channel
+    u.handleSftp = null;
+  }
+  const attrs = await lstatOrNull(sftp, meta.partPath);
+  if (!attrs) throw new ApiError(404, 'The partial upload is gone from the server; start the upload again', { code: 'UPLOAD_NOT_FOUND' });
+  if (typeOf(attrs.mode) !== 'file') {
+    throw new ApiError(409, 'The partial upload was replaced by something that is not a regular file', { code: 'UPLOAD_NOT_FOUND' });
+  }
+  const handle = await openHandle(sftp, meta.partPath, 'r+');
+  if (u.handle) {
+    // Lost a race with a parallel chunk: keep theirs.
+    await closeHandle(sftp, handle);
+    return u.handle;
+  }
+  u.handle = handle;
+  u.handleSftp = sftp;
+  return handle;
 }
 
 /** POST /sessions/:id/files/uploads */
@@ -764,103 +918,270 @@ export async function createUpload(sessionId, owner, { path, size, overwrite = f
       details: { maxBytes: settings.maxBytes },
     });
   }
-
-  const dir = posix.dirname(target);
-  const dirAttrs = await lstatOrNull(sftp, dir);
-  if (!dirAttrs) throw new ApiError(404, `No such folder: ${dir}`, { code: 'PATH_NOT_FOUND' });
-  if (typeOf(dirAttrs.mode) === 'file' || typeOf(dirAttrs.mode) === 'other') {
-    throw new ApiError(400, `Not a folder: ${dir}`, { code: 'NOT_A_DIRECTORY' });
+  const st = stateFor(rec.id);
+  pruneState(st);
+  if (st.uploads.size >= MAX_OPEN_UPLOADS_PER_SESSION) {
+    throw new ApiError(429, `At most ${MAX_OPEN_UPLOADS_PER_SESSION} unfinished uploads per session; finish or cancel one first`, {
+      code: 'TOO_MANY_TRANSFERS',
+      details: { retryAfterSeconds: 5 },
+    });
   }
-  const existing = await lstatOrNull(sftp, target);
-  if (existing && typeOf(existing.mode) === 'dir') throw new ApiError(400, `A folder has that name: ${target}`, { code: 'IS_A_DIRECTORY' });
-  if (existing && !overwrite) throw new ApiError(409, `Already exists: ${target}`, { code: 'ALREADY_EXISTS' });
 
-  const uploadId = crypto.randomBytes(16).toString('base64url');
-  const partPath = posix.join(dir, `.${posix.basename(target)}${PART_INFIX}${uploadId}`);
-  const chunkBytes = settings.chunkBytes; // fixed for the life of this upload
-  const chunkCount = size === 0 ? 0 : Math.ceil(size / chunkBytes);
+  return withDenialAudit(rec, owner, ACTIONS.upload, { path: target, size }, async () => {
+    const dir = posix.dirname(target);
+    const dirAttrs = await lstatOrNull(sftp, dir);
+    if (!dirAttrs) throw new ApiError(404, `No such folder: ${dir}`, { code: 'PATH_NOT_FOUND' });
+    if (typeOf(dirAttrs.mode) === 'file' || typeOf(dirAttrs.mode) === 'other') {
+      throw new ApiError(400, `Not a folder: ${dir}`, { code: 'NOT_A_DIRECTORY' });
+    }
+    const existing = await lstatOrNull(sftp, target);
+    if (existing && typeOf(existing.mode) === 'dir') throw new ApiError(400, `A folder has that name: ${target}`, { code: 'IS_A_DIRECTORY' });
+    if (existing && !overwrite) throw new ApiError(409, `Already exists: ${target}`, { code: 'ALREADY_EXISTS' });
 
-  // Create (and truncate) the part file now: permission problems surface
-  // here, before the browser has sent a single chunk.
-  const handle = await openHandle(sftp, partPath, 'w');
-  await closeHandle(sftp, handle);
+    const uploadId = crypto.randomBytes(16).toString('base64url');
+    const partPath = posix.join(dir, `.${posix.basename(target)}${PART_INFIX}${uploadId}`);
+    const chunkBytes = settings.chunkBytes; // fixed for the life of this upload
+    const chunkCount = size === 0 ? 0 : Math.ceil(size / chunkBytes);
 
-  await redis
-    .multi()
-    .hset(UPLOAD_KEY(uploadId), {
-      orgId: rec.orgId,
-      userId: rec.userId,
-      sessionId: rec.id,
-      path: target,
-      partPath,
-      size: String(size),
-      chunkBytes: String(chunkBytes),
-      chunkCount: String(chunkCount),
-      overwrite: overwrite ? '1' : '0',
-      createdAt: String(Date.now()),
-    })
-    .expire(UPLOAD_KEY(uploadId), UPLOAD_TTL_SECONDS)
-    .exec();
-  stateFor(rec.id).uploads.add(uploadId);
+    // Create the part file now, exclusively (O_CREAT|O_EXCL: never through
+    // an existing file or symlink), and keep the handle for every chunk.
+    // Permission problems surface here, before the browser sends a chunk.
+    const handle = await openHandle(sftp, partPath, 'wx');
+    if (rec.ended) {
+      await closeHandle(sftp, handle);
+      await call(sftp, 'unlink', partPath).catch(() => {});
+      throw sessionGone();
+    }
+    const u = uploadLive(st, uploadId);
+    u.handle = handle;
+    u.handleSftp = sftp;
 
-  return { uploadId, chunkBytes, chunkCount, partPath };
+    await redis
+      .multi()
+      .hset(UPLOAD_KEY(uploadId), {
+        orgId: rec.orgId,
+        userId: rec.userId,
+        sessionId: rec.id,
+        path: target,
+        partPath,
+        size: String(size),
+        chunkBytes: String(chunkBytes),
+        chunkCount: String(chunkCount),
+        overwrite: overwrite ? '1' : '0',
+        createdAt: String(Date.now()),
+      })
+      .expire(UPLOAD_KEY(uploadId), UPLOAD_TTL_SECONDS)
+      .exec();
+    if (rec.ended) {
+      // The session's cleanup may already have run without seeing this one.
+      await dropUploadState(rec.id, uploadId);
+      await call(sftp, 'unlink', partPath).catch(() => {});
+      states.delete(rec.id);
+      throw sessionGone();
+    }
+
+    return { uploadId, chunkBytes, chunkCount, partPath };
+  });
+}
+
+/**
+ * Positional writer for one chunk: bytes are written to the part file as
+ * they arrive (pieces of the channel's max write size, IO_DEPTH in flight),
+ * so a chunk never sits in memory whole. settle() waits for every write
+ * that was issued, even after a failure, so the caller can release the
+ * chunk's index lock knowing nothing more will touch the file.
+ */
+class ChunkWriter {
+  constructor(sftp, handle, position, { check } = {}) {
+    this.sftp = sftp;
+    this.handle = handle;
+    this.position = position;
+    this.piece = pieceSize(sftp._maxWriteLen);
+    this.parts = [];
+    this.buffered = 0;
+    this.inflight = [];
+    this.error = null;
+    this.check = check;
+  }
+
+  dispatch(buf) {
+    this.check?.();
+    const at = this.position;
+    this.position += buf.length;
+    const p = call(this.sftp, 'write', this.handle, buf, 0, buf.length, at);
+    p.catch((err) => {
+      if (!this.error) this.error = err;
+    });
+    this.inflight.push(p);
+  }
+
+  async push(buf) {
+    if (this.error) throw this.error;
+    this.parts.push(buf);
+    this.buffered += buf.length;
+    if (this.buffered < this.piece) return;
+    let all = Buffer.concat(this.parts, this.buffered);
+    while (all.length >= this.piece) {
+      this.dispatch(all.subarray(0, this.piece));
+      all = all.subarray(this.piece);
+    }
+    this.parts = all.length ? [Buffer.from(all)] : [];
+    this.buffered = all.length;
+    while (this.inflight.length >= IO_DEPTH) await this.inflight.shift().catch(() => {});
+    if (this.error) throw this.error;
+  }
+
+  async flush() {
+    if (this.buffered) this.dispatch(Buffer.concat(this.parts, this.buffered));
+    this.parts = [];
+    this.buffered = 0;
+    await this.settle();
+    if (this.error) throw this.error;
+  }
+
+  async settle() {
+    const pending = this.inflight;
+    this.inflight = [];
+    await Promise.allSettled(pending);
+  }
+}
+
+function asIterable(source) {
+  if (source == null) return [];
+  if (Buffer.isBuffer(source)) return [source];
+  return source;
 }
 
 /**
  * First half of PUT .../chunks/:index — everything that can be refused
- * before the body is read (ownership, mode, upload, index, slot), so a
- * refused chunk costs no 16 MB of buffering. Returns the exact body length
- * the route's parser must accept and a `write(body, sha256Hex)`.
+ * before the body is read (ownership, mode, upload, completing, index, the
+ * index already in flight or already received with other content, the
+ * per-upload / per-user / per-session in-flight caps), so a refused chunk
+ * costs no buffering at all. Returns the exact body length expected, an
+ * idempotent `release`, and `write(source)` that streams the body (a
+ * Readable or a Buffer) into the part file while hashing it.
  */
-export async function beginChunk(sessionId, owner, { uploadId, index }) {
+export async function beginChunk(sessionId, owner, { uploadId, index, sha256 }) {
   const { rec, sftp } = await context(sessionId, owner, { need: 'FULL', action: ACTIONS.upload, auditMeta: { uploadId } });
   const meta = await loadUpload(rec, uploadId);
   const i = Number(index);
   if (!Number.isInteger(i) || i < 0 || i >= meta.chunkCount) {
     throw new ApiError(400, `Chunk index must be between 0 and ${meta.chunkCount - 1}`, { code: 'CHUNK_INDEX_INVALID' });
   }
+  assertLive(rec);
+  const st = stateFor(rec.id);
+  const u = uploadLive(st, uploadId);
   const expectedLength = chunkLength(meta, i);
-  const release = acquireSlot(rec.id, `up:${uploadId}`);
 
-  const refuse = async (status, code, message, extra = {}) => {
+  const refuse = async (status, code, message, extra = {}, details) => {
     await audit(rec, owner, `${ACTIONS.upload}.denied`, { path: meta.path, uploadId, index: i, reason: code, ...extra });
-    return new ApiError(status, message, { code });
+    return new ApiError(status, message, { code, ...(details ? { details } : {}) });
   };
 
-  async function write(body, sha256Header) {
-    const data = Buffer.isBuffer(body) ? body : Buffer.alloc(0);
-    if (data.length !== expectedLength) {
-      throw await refuse(400, 'CHUNK_SIZE_MISMATCH', `Chunk ${i} must be exactly ${expectedLength} bytes (got ${data.length})`, {
-        expected: expectedLength,
-        received: data.length,
-      });
-    }
-    const claimed = String(sha256Header || '').trim().toLowerCase();
-    const actual = crypto.createHash('sha256').update(data).digest('hex');
-    if (!SHA256_RE.test(claimed) || claimed !== actual) {
-      throw await refuse(422, 'CHUNK_HASH_MISMATCH', `Chunk ${i} does not match its X-Chunk-Sha256`);
-    }
+  if (meta.completing || u.completing) {
+    throw new ApiError(409, 'This upload is being completed; no more chunks are accepted', { code: 'UPLOAD_COMPLETING' });
+  }
+  const claimed = String(sha256 || '').trim().toLowerCase();
+  if (!SHA256_RE.test(claimed)) {
+    throw await refuse(422, 'CHUNK_HASH_MISMATCH', `Chunk ${i} needs an X-Chunk-Sha256 header (64 lowercase hex characters)`);
+  }
+  // First hash wins: once a chunk has been received its bytes are fixed, so
+  // what complete() hashes into the manifest is what is on disk.
+  const previous = await redis.hget(CHUNKS_KEY(uploadId), String(i));
+  if (previous && previous !== claimed) {
+    throw await refuse(409, 'CHUNK_CONFLICT', `Chunk ${i} was already received with different content`);
+  }
+  const duplicate = previous === claimed;
 
-    // Already have this exact chunk (a retry whose first response was lost):
-    // nothing to write.
-    const previous = await redis.hget(CHUNKS_KEY(uploadId), String(i));
-    if (previous !== actual) {
-      const handle = await openHandle(sftp, meta.partPath, 'r+');
-      try {
-        await writeAt(sftp, handle, data, i * meta.chunkBytes);
-      } catch (err) {
-        throw sftpError(err, meta.path);
-      } finally {
-        await closeHandle(sftp, handle);
+  // In-flight caps — synchronous from here to the end of acquisition.
+  if (u.inflight.has(i)) {
+    throw new ApiError(429, `Chunk ${i} is already being received`, { code: 'CHUNK_IN_PROGRESS', details: { retryAfterSeconds: 1 } });
+  }
+  if (u.inflight.size >= MAX_CHUNKS_IN_FLIGHT_PER_UPLOAD) {
+    throw new ApiError(429, `At most ${MAX_CHUNKS_IN_FLIGHT_PER_UPLOAD} chunks of one upload can be sent at once`, {
+      code: 'TOO_MANY_TRANSFERS',
+      details: { retryAfterSeconds: 1 },
+    });
+  }
+  const userCount = userChunksInFlight.get(rec.userId) || 0;
+  if (userCount >= MAX_CHUNKS_IN_FLIGHT_PER_USER) {
+    throw new ApiError(429, `At most ${MAX_CHUNKS_IN_FLIGHT_PER_USER} chunks can be sent at once`, {
+      code: 'TOO_MANY_TRANSFERS',
+      details: { retryAfterSeconds: 1 },
+    });
+  }
+  const releaseSlot = acquireSlot(rec.id, `up:${uploadId}`);
+  u.inflight.add(i);
+  userChunksInFlight.set(rec.userId, userCount + 1);
+
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    releaseSlot();
+    u.inflight.delete(i);
+    const n = (userChunksInFlight.get(rec.userId) || 1) - 1;
+    if (n <= 0) userChunksInFlight.delete(rec.userId);
+    else userChunksInFlight.set(rec.userId, n);
+  };
+
+  async function write(source) {
+    try {
+      const hash = crypto.createHash('sha256');
+      let received = 0;
+      let writer = null;
+      if (!duplicate) {
+        const handle = await partHandle(sftp, u, meta);
+        assertLive(rec);
+        writer = new ChunkWriter(sftp, handle, i * meta.chunkBytes, { check: () => assertLive(rec) });
       }
-      await redis
-        .multi()
-        .hset(CHUNKS_KEY(uploadId), String(i), actual)
-        .expire(CHUNKS_KEY(uploadId), UPLOAD_TTL_SECONDS)
-        .exec();
+      try {
+        for await (const piece of asIterable(source)) {
+          const buf = Buffer.isBuffer(piece) ? piece : Buffer.from(piece);
+          received += buf.length;
+          if (received > expectedLength) break;
+          hash.update(buf);
+          if (writer) await writer.push(buf);
+        }
+        if (writer && received <= expectedLength) await writer.flush();
+        else if (writer) await writer.settle(); // oversize: nothing more is written, wait for what was
+      } catch (err) {
+        if (writer) await writer.settle();
+        if (err instanceof ApiError) throw err;
+        if (err?.code === 'ECONNRESET' || err?.code === 'ERR_STREAM_PREMATURE_CLOSE' || err?.message === 'aborted') {
+          throw new ApiError(400, 'Chunk upload was interrupted', { code: 'CHUNK_SIZE_MISMATCH' });
+        }
+        throw sftpError(err, meta.path);
+      }
+      assertLive(rec);
+      if (received !== expectedLength) {
+        throw await refuse(400, 'CHUNK_SIZE_MISMATCH', `Chunk ${i} must be exactly ${expectedLength} bytes${received > expectedLength ? ' (got more)' : ` (got ${received})`}`, {
+          expected: expectedLength,
+          received,
+        });
+      }
+      const actual = hash.digest('hex');
+      if (claimed !== actual) {
+        // Whatever was written for this index is not recorded, so the chunk
+        // must be sent again; the part file is only renamed into place once
+        // every chunk is recorded.
+        throw await refuse(422, 'CHUNK_HASH_MISMATCH', `Chunk ${i} does not match its X-Chunk-Sha256`);
+      }
+      if (!duplicate) {
+        const [[, set]] = await redis
+          .multi()
+          .hsetnx(CHUNKS_KEY(uploadId), String(i), actual)
+          .expire(CHUNKS_KEY(uploadId), UPLOAD_TTL_SECONDS)
+          .exec();
+        if (set !== 1 && (await redis.hget(CHUNKS_KEY(uploadId), String(i))) !== actual) {
+          throw await refuse(409, 'CHUNK_CONFLICT', `Chunk ${i} was already received with different content`);
+        }
+      }
+      const count = await redis.hlen(CHUNKS_KEY(uploadId));
+      return { index: i, received: count };
+    } finally {
+      release();
     }
-    const received = await redis.hlen(CHUNKS_KEY(uploadId));
-    return { index: i, received };
   }
 
   return { expectedLength, release, write };
@@ -891,8 +1212,29 @@ export function manifestHash(hashesInOrder) {
 export async function completeUpload(sessionId, owner, { uploadId }) {
   const { rec, sftp } = await context(sessionId, owner, { need: 'FULL', action: ACTIONS.upload, auditMeta: { uploadId } });
   const meta = await loadUpload(rec, uploadId);
-  const hashes = await redis.hgetall(CHUNKS_KEY(uploadId));
+  const u = uploadLive(stateFor(rec.id), uploadId);
 
+  // One completion at a time; while it runs, beginChunk refuses new chunks.
+  if (u.completing || (await redis.hsetnx(UPLOAD_KEY(uploadId), 'completing', '1')) !== 1) {
+    throw new ApiError(409, 'This upload is already being completed', { code: 'UPLOAD_COMPLETING' });
+  }
+  u.completing = true;
+  let finished = false;
+  try {
+    const result = await withDenialAudit(rec, owner, ACTIONS.upload, { path: meta.path, uploadId }, () => finishUpload(rec, owner, sftp, meta, u));
+    finished = true;
+    return result;
+  } finally {
+    if (!finished) {
+      u.completing = false;
+      await redis.hdel(UPLOAD_KEY(uploadId), 'completing').catch(() => {});
+    }
+  }
+}
+
+async function finishUpload(rec, owner, sftp, meta, u) {
+  const { uploadId } = meta;
+  const hashes = await redis.hgetall(CHUNKS_KEY(uploadId));
   const missing = [];
   const ordered = [];
   for (let i = 0; i < meta.chunkCount; i += 1) {
@@ -906,10 +1248,14 @@ export async function completeUpload(sessionId, owner, { uploadId }) {
       details: { missing },
     });
   }
+  // Every index is recorded, so nothing can be writing any more (a chunk is
+  // only ever written while its index is missing, one request at a time).
+  await closeUploadHandle(u);
+  assertLive(rec);
 
   const partAttrs = await lstatOrNull(sftp, meta.partPath);
-  if (!partAttrs) {
-    // Someone deleted the part file under us; the upload can't be recovered.
+  if (!partAttrs || typeOf(partAttrs.mode) !== 'file') {
+    // Deleted (or swapped for something else) under us; can't be recovered.
     await dropUploadState(rec.id, uploadId);
     throw new ApiError(404, 'The partial upload is gone from the server; start the upload again', { code: 'UPLOAD_NOT_FOUND' });
   }
@@ -926,6 +1272,7 @@ export async function completeUpload(sessionId, owner, { uploadId }) {
   if (existing && !meta.overwrite) {
     throw new ApiError(409, `Already exists: ${meta.path}`, { code: 'ALREADY_EXISTS' });
   }
+  assertLive(rec);
   try {
     await moveInto(sftp, meta.partPath, meta.path, { overwrite: meta.overwrite, targetExists: !!existing });
   } catch (err) {
@@ -955,6 +1302,7 @@ export async function abortUpload(sessionId, owner, { uploadId }) {
   const rec = ownedRecord(sessionId, owner);
   const meta = await loadUpload(rec, uploadId);
   try {
+    await closeUploadHandle(states.get(rec.id)?.uploads.get(uploadId));
     const sftp = await getSftp(rec);
     await call(sftp, 'unlink', meta.partPath).catch(() => {});
   } finally {
@@ -967,19 +1315,46 @@ export async function abortUpload(sessionId, owner, { uploadId }) {
 // Download tickets
 // ---------------------------------------------------------------------------
 
+function zipLimit(maxFiles, maxBytes, extra = {}) {
+  return new ApiError(413, `Folder is too large to zip (limit ${maxFiles} files / ${humanSize(maxBytes)})`, {
+    code: 'ZIP_LIMIT_EXCEEDED',
+    details: { maxFiles, maxBytes, ...extra },
+  });
+}
+
 /**
- * Walk a folder for a zip (no symlink following). Throws ZIP_LIMIT_EXCEEDED
- * as soon as a limit is passed, so a huge tree is not walked to the end.
+ * Walk a folder for a zip. Throws ZIP_LIMIT_EXCEEDED as soon as a limit is
+ * passed, so a huge tree is not walked to the end. Bounded on every axis:
+ * files and bytes (the org limits), and everything visited — folders, links,
+ * skipped entries — plus depth, so a tree of empty folders or links can't
+ * make it walk forever. Symlinks are never followed: a folder is only
+ * descended into after an lstat of its own path says it is a real folder
+ * (not just because the listing that contained it said so).
  */
-async function walkTree(sftp, root, { maxFiles, maxBytes }) {
+async function walkTree(sftp, root, { maxFiles, maxBytes, maxEntries = maxFiles + ZIP_EXTRA_ENTRIES, maxDepth = ZIP_MAX_DEPTH }) {
   const files = [];
   const dirs = [];
   const skipped = [];
   let totalBytes = 0;
-  const queue = [''];
+  let visited = 0;
+  const queue = [{ rel: '', depth: 0 }];
+  const tooBig = (extra) => zipLimit(maxFiles, maxBytes, extra);
   while (queue.length) {
-    const rel = queue.shift();
+    const { rel, depth } = queue.shift();
     const abs = rel ? `${root === '/' ? '' : root}/${rel}` : root;
+    if (rel) {
+      let attrs;
+      try {
+        attrs = await call(sftp, 'lstat', abs);
+      } catch {
+        skipped.push({ path: rel, reason: 'folder not readable' });
+        continue;
+      }
+      if (typeOf(attrs.mode) !== 'dir') {
+        skipped.push({ path: rel, reason: typeOf(attrs.mode) === 'symlink' ? 'symbolic link (not followed)' : 'not a regular file' });
+        continue;
+      }
+    }
     let items;
     try {
       items = await call(sftp, 'readdir', abs);
@@ -991,25 +1366,44 @@ async function walkTree(sftp, root, { maxFiles, maxBytes }) {
     if (rel) dirs.push(rel);
     for (const item of items) {
       const name = item.filename;
-      if (name === '.' || name === '..' || PART_RE.test(name)) continue;
+      if (name === '.' || name === '..' || PART_RE.test(name) || name.includes('/')) continue;
+      visited += 1;
+      if (visited > maxEntries) throw tooBig({ maxEntries });
       const childRel = rel ? `${rel}/${name}` : name;
       const type = typeOf(item.attrs.mode);
-      if (type === 'dir') queue.push(childRel);
-      else if (type === 'file') {
+      if (type === 'dir') {
+        if (depth + 1 > maxDepth) throw tooBig({ maxDepth });
+        queue.push({ rel: childRel, depth: depth + 1 });
+      } else if (type === 'file') {
         const size = Number(item.attrs.size) || 0;
         files.push({ rel: childRel, abs: `${abs === '/' ? '' : abs}/${name}`, size, mtime: item.attrs.mtime, mode: item.attrs.mode });
         totalBytes += size;
-        if (files.length > maxFiles || totalBytes > maxBytes) {
-          throw new ApiError(413, `Folder is too large to zip (limit ${maxFiles} files / ${humanSize(maxBytes)})`, {
-            code: 'ZIP_LIMIT_EXCEEDED',
-            details: { maxFiles, maxBytes },
-          });
-        }
+        if (files.length > maxFiles || totalBytes > maxBytes) throw tooBig();
       } else if (type === 'symlink') skipped.push({ path: childRel, reason: 'symbolic link (not followed)' });
       else skipped.push({ path: childRel, reason: 'not a regular file' });
     }
   }
   return { files, dirs, skipped, totalBytes };
+}
+
+/** The zip limits still hold for a walk done earlier (settings may have tightened). */
+function checkWalkLimits(walk, { maxFiles, maxBytes }) {
+  if (walk.files.length > maxFiles || walk.totalBytes > maxBytes) throw zipLimit(maxFiles, maxBytes);
+}
+
+/** Walk for a zip while holding one of the session's transfer slots. */
+async function walkHoldingSlot(rec, sftp, root, settings) {
+  const release = acquireSlot(rec.id, Symbol('zip-walk'));
+  try {
+    return await walkTree(sftp, root, { maxFiles: settings.zipMaxFiles, maxBytes: settings.maxBytes });
+  } finally {
+    release();
+  }
+}
+
+function rememberWalk(st, ticket, walk) {
+  st.zipWalks.set(ticket, walk);
+  while (st.zipWalks.size > ZIP_WALK_CACHE_PER_SESSION) st.zipWalks.delete(st.zipWalks.keys().next().value);
 }
 
 /** POST /sessions/:id/files/download-ticket */
@@ -1018,20 +1412,22 @@ export async function createDownloadTicket(sessionId, owner, { path, kind = 'fil
   const { rec, settings, sftp, home } = await context(sessionId, owner, { need: 'DOWNLOAD', action, auditMeta: { path } });
   const target = resolvePath(path, home);
   const extra = {};
+  let walk = null;
 
   if (kind === 'zip') {
     const attrs = await lstatOrNull(sftp, target);
     if (!attrs) throw new ApiError(404, `No such folder: ${target}`, { code: 'PATH_NOT_FOUND' });
     if (typeOf(attrs.mode) !== 'dir') throw new ApiError(400, `Not a folder: ${target}`, { code: 'NOT_A_DIRECTORY' });
     // Same pre-walk as the download itself, so the panel can say "too large"
-    // instead of sending the browser to an error page.
+    // instead of sending the browser to an error page. Holds a transfer slot
+    // (a walk is real work on the target) and is kept for the download.
     try {
-      const walk = await walkTree(sftp, target, { maxFiles: settings.zipMaxFiles, maxBytes: settings.maxBytes });
+      walk = await walkHoldingSlot(rec, sftp, target, settings);
       extra.size = walk.totalBytes;
       extra.fileCount = walk.files.length;
     } catch (err) {
-      if (err.code === 'ZIP_LIMIT_EXCEEDED') {
-        await audit(rec, owner, `${ACTIONS.download_zip}.denied`, { path: target, reason: 'ZIP_LIMIT_EXCEEDED' });
+      if (err.code === 'ZIP_LIMIT_EXCEEDED' || err.code === 'SFTP_PERMISSION_DENIED') {
+        await audit(rec, owner, `${ACTIONS.download_zip}.denied`, { path: target, reason: err.code });
       }
       throw err;
     }
@@ -1040,7 +1436,11 @@ export async function createDownloadTicket(sessionId, owner, { path, kind = 'fil
     try {
       attrs = await call(sftp, 'stat', target); // follows symlinks: a link to a file downloads the file
     } catch (err) {
-      throw sftpError(err, target);
+      const mapped = sftpError(err, target);
+      if (mapped.code === 'SFTP_PERMISSION_DENIED') {
+        await audit(rec, owner, `${ACTIONS.download}.denied`, { path: target, reason: mapped.code });
+      }
+      throw mapped;
     }
     const type = typeOf(attrs.mode);
     if (type === 'dir') throw new ApiError(400, `Is a folder: ${target}`, { code: 'IS_A_DIRECTORY' });
@@ -1054,6 +1454,7 @@ export async function createDownloadTicket(sessionId, owner, { path, kind = 'fil
     }
     extra.size = Number(attrs.size);
   }
+  assertLive(rec);
 
   const ticket = crypto.randomBytes(32).toString('base64url');
   const expiresAt = new Date(Date.now() + TICKET_TTL_SECONDS * 1000);
@@ -1070,7 +1471,14 @@ export async function createDownloadTicket(sessionId, owner, { path, kind = 'fil
     })
     .expire(TICKET_KEY(ticket), TICKET_TTL_SECONDS)
     .exec();
-  stateFor(rec.id).tickets.add(ticket);
+  if (rec.ended) {
+    await redis.del(TICKET_KEY(ticket)).catch(() => {});
+    throw sessionGone();
+  }
+  const st = stateFor(rec.id);
+  pruneState(st);
+  st.tickets.set(ticket, expiresAt.getTime());
+  if (walk) rememberWalk(st, ticket, walk);
 
   return {
     ticket,
@@ -1088,15 +1496,26 @@ function ticketInvalid() {
 /**
  * Resolve a ticket into a live, still-permitted download. Reusable for its
  * 10 minutes (Range resume opens many requests) but only while its hub
- * session lives and the mode still allows downloads.
+ * session lives and the mode still allows downloads, and only from the
+ * client address that first redeemed it: a link that leaks (copied into a
+ * chat, a proxy log) is useless from anywhere else.
  */
-async function redeemTicket(ticket) {
+async function redeemTicket(ticket, clientIp) {
   if (typeof ticket !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(ticket)) throw ticketInvalid();
   const meta = await redis.hgetall(TICKET_KEY(ticket));
   if (!meta || !meta.sessionId) throw ticketInvalid();
   const rec = hub.get(meta.sessionId);
   if (!rec || rec.ended || rec.userId !== meta.userId || rec.orgId !== meta.orgId) {
     await redis.del(TICKET_KEY(ticket)).catch(() => {});
+    throw ticketInvalid();
+  }
+  const ip = String(clientIp || '');
+  if (!meta.boundIp) {
+    await redis.hsetnx(TICKET_KEY(ticket), 'boundIp', ip);
+    meta.boundIp = await redis.hget(TICKET_KEY(ticket), 'boundIp');
+  }
+  if (meta.boundIp !== ip) {
+    logger.warn('sftpService: download ticket used from a second address', { sessionId: meta.sessionId });
     throw ticketInvalid();
   }
   const owner = { userId: meta.userId, orgId: meta.orgId, ip: meta.ip || null, userAgent: meta.userAgent || undefined };
@@ -1113,20 +1532,28 @@ async function redeemTicket(ticket) {
  */
 export async function serveDownload(req, res) {
   const ticket = req.query?.t;
-  const { meta, owner } = await redeemTicket(ticket);
+  const { meta, owner } = await redeemTicket(ticket, req.ip);
   owner.ip = req.ip || owner.ip;
   owner.userAgent = req.headers['user-agent'] || owner.userAgent;
   const action = meta.kind === 'zip' ? ACTIONS.download_zip : ACTIONS.download;
   const ctx = await context(meta.sessionId, owner, { need: 'DOWNLOAD', action, auditMeta: { path: meta.path } });
   const isHead = req.method === 'HEAD';
-  // Audited once per ticket, on its first real (GET) response.
-  const firstResponse = async () => !isHead && (await redis.hsetnx(TICKET_KEY(ticket), 'audited', '1')) === 1;
+  // Every whole-file GET is audited (and every zip, which is always whole);
+  // of the ranged GETs of a resume, the first one is. HEAD never is. The
+  // session history (metadata.fileTransfers) still gets one entry per ticket.
+  const shouldAudit = async (ranged) => {
+    if (isHead) return false;
+    if (!ranged) return true;
+    return (await redis.hsetnx(TICKET_KEY(ticket), 'auditedRange', '1')) === 1;
+  };
+  const firstRecord = async () => (await redis.hsetnx(TICKET_KEY(ticket), 'recorded', '1')) === 1;
+  const hooks = { shouldAudit, firstRecord, cachedWalk: states.get(meta.sessionId)?.zipWalks.get(ticket) || null };
 
-  if (meta.kind === 'zip') return serveZip(ctx, owner, meta, res, firstResponse);
-  return serveFile(ctx, owner, meta, req, res, firstResponse, isHead);
+  if (meta.kind === 'zip') return serveZip(ctx, owner, meta, res, hooks);
+  return serveFile(ctx, owner, meta, req, res, hooks, isHead);
 }
 
-async function serveFile({ rec, sftp }, owner, meta, req, res, firstResponse, isHead) {
+async function serveFile({ rec, settings, sftp }, owner, meta, req, res, { shouldAudit, firstRecord }, isHead) {
   let attrs;
   try {
     attrs = await call(sftp, 'stat', meta.path);
@@ -1135,14 +1562,22 @@ async function serveFile({ rec, sftp }, owner, meta, req, res, firstResponse, is
   }
   if (typeOf(attrs.mode) !== 'file') throw new ApiError(400, `Not a regular file: ${meta.path}`, { code: 'NOT_A_FILE' });
   const size = Number(attrs.size) || 0;
+  // The size cap holds at download time too: a file that grew past it (or a
+  // limit that tightened) since the ticket was minted is refused here.
+  if (size > settings.maxBytes) {
+    await audit(rec, owner, `${ACTIONS.download}.denied`, { path: meta.path, size, reason: 'FILE_TOO_LARGE' });
+    throw new ApiError(413, `File is larger than the ${humanSize(settings.maxBytes)} limit`, {
+      code: 'FILE_TOO_LARGE',
+      details: { maxBytes: settings.maxBytes },
+    });
+  }
   const mtime = attrs.mtime ? new Date(attrs.mtime * 1000) : null;
   const etag = `W/"${size.toString(16)}-${(attrs.mtime || 0).toString(16)}"`;
 
   // If-Range: resume only if the file is still the one the client started
   // on; otherwise send it whole rather than splice two versions together.
   let range = parseRange(req.headers.range, size);
-  const ifRange = req.headers['if-range'];
-  if (range && ifRange && ifRange !== etag && !(mtime && ifRange === mtime.toUTCString())) range = null;
+  if (range && !ifRangeMatches(req.headers['if-range'], { etag, lastModified: mtime ? mtime.toUTCString() : null })) range = null;
 
   res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('Cache-Control', 'no-store');
@@ -1167,9 +1602,9 @@ async function serveFile({ rec, sftp }, owner, meta, req, res, firstResponse, is
 
   if (isHead || length === 0) {
     res.end();
-    if (!isHead && (await firstResponse())) {
+    if (await shouldAudit(!!range)) {
       await audit(rec, owner, ACTIONS.download, { path: meta.path, size, bytesSent: 0, durationMs: 0 });
-      await recordTransfer(rec, { action: 'download', path: meta.path, size });
+      if (await firstRecord()) await recordTransfer(rec, { action: 'download', path: meta.path, size });
     }
     return;
   }
@@ -1192,7 +1627,7 @@ async function serveFile({ rec, sftp }, owner, meta, req, res, firstResponse, is
   const done = async () => {
     release();
     await closeHandle(sftp, handle);
-    if (await firstResponse()) {
+    if (await shouldAudit(!!range)) {
       await audit(rec, owner, ACTIONS.download, {
         path: meta.path,
         size,
@@ -1200,7 +1635,7 @@ async function serveFile({ rec, sftp }, owner, meta, req, res, firstResponse, is
         durationMs: Date.now() - startedAt,
         ...(range ? { range: `${start}-${end}` } : {}),
       });
-      await recordTransfer(rec, { action: 'download', path: meta.path, size });
+      if (await firstRecord()) await recordTransfer(rec, { action: 'download', path: meta.path, size });
     }
   };
 
@@ -1229,27 +1664,37 @@ function zipName(rel) {
   return rel.split('/').map(zipSegment).join('/');
 }
 
-async function serveZip({ rec, settings, sftp }, owner, meta, res, firstResponse) {
+async function serveZip({ rec, settings, sftp }, owner, meta, res, { shouldAudit, firstRecord, cachedWalk }) {
   const root = meta.path;
   const attrs = await lstatOrNull(sftp, root);
   if (!attrs) throw new ApiError(404, `No such folder: ${root}`, { code: 'PATH_NOT_FOUND' });
   if (typeOf(attrs.mode) !== 'dir') throw new ApiError(400, `Not a folder: ${root}`, { code: 'NOT_A_DIRECTORY' });
 
+  // The slot is taken before the walk: walking is real work on the target.
+  const release = acquireSlot(rec.id, Symbol('zip'));
   // Before the first byte: once headers are out, a limit can only cut the
-  // download short, which looks like a network error.
+  // download short, which looks like a network error. The walk done when the
+  // ticket was minted is reused (re-checked against the current limits).
   let walk;
   try {
-    walk = await walkTree(sftp, root, { maxFiles: settings.zipMaxFiles, maxBytes: settings.maxBytes });
+    const limits = { maxFiles: settings.zipMaxFiles, maxBytes: settings.maxBytes };
+    if (cachedWalk) {
+      checkWalkLimits(cachedWalk, limits);
+      walk = cachedWalk;
+    } else {
+      walk = await walkTree(sftp, root, limits);
+    }
+    assertLive(rec);
   } catch (err) {
+    release();
     if (err.code === 'ZIP_LIMIT_EXCEEDED') {
       await audit(rec, owner, `${ACTIONS.download_zip}.denied`, { path: root, reason: 'ZIP_LIMIT_EXCEEDED' });
     }
     throw err;
   }
 
-  const release = acquireSlot(rec.id, Symbol('zip'));
   const folder = root === '/' ? 'root' : posix.basename(root);
-  const audited = await firstResponse();
+  const audited = await shouldAudit(false);
   const startedAt = Date.now();
 
   res.status(200);
@@ -1295,6 +1740,17 @@ async function serveZip({ rec, settings, sftp }, owner, meta, res, firstResponse
     // stream ended, which yazl consumes in order.
     for (const f of walk.files) {
       if (aborted) break;
+      if (rec.ended) {
+        aborted = true;
+        res.destroy();
+        break;
+      }
+      // The byte cap holds while streaming too: each entry is read for at
+      // most the size the walk saw, and never past the org limit in total.
+      if (totalBytes + f.size > settings.maxBytes) {
+        skipped.push({ path: f.rel, reason: 'over the download size limit' });
+        continue;
+      }
       let handle;
       try {
         handle = await call(sftp, 'open', f.abs, 'r');
@@ -1360,7 +1816,7 @@ async function serveZip({ rec, settings, sftp }, owner, meta, res, firstResponse
         durationMs: Date.now() - startedAt,
         ...(aborted ? { aborted: true } : {}),
       });
-      await recordTransfer(rec, { action: 'download_zip', path: root, size: totalBytes });
+      if (await firstRecord()) await recordTransfer(rec, { action: 'download_zip', path: root, size: totalBytes });
     }
   }
 }
@@ -1374,12 +1830,14 @@ async function cleanupSession(rec) {
   if (!st) return;
   states.delete(rec.id);
 
-  const uploads = [...st.uploads];
-  const tickets = [...st.tickets];
+  const uploads = [...st.uploads.keys()];
+  const tickets = [...st.tickets.keys()];
+  st.zipWalks.clear();
   let sftp = null;
   if (uploads.length && st.sftpPromise) sftp = await st.sftpPromise.catch(() => null);
 
   for (const uploadId of uploads) {
+    await closeUploadHandle(st.uploads.get(uploadId));
     const partPath = await redis.hget(UPLOAD_KEY(uploadId), 'partPath').catch(() => null);
     if (sftp && partPath) await call(sftp, 'unlink', partPath).catch(() => {});
     await redis.del(UPLOAD_KEY(uploadId), CHUNKS_KEY(uploadId)).catch(() => {});
@@ -1412,8 +1870,9 @@ export default {
   decorateSessions,
   manifestHash,
   parseRange,
+  ifRangeMatches,
   contentDisposition,
 };
 
 // Exported for tests only.
-export const __testing = { states, cleanupSession, walkTree, resolvePath, SftpRangeReader };
+export const __testing = { states, userChunksInFlight, cleanupSession, walkTree, resolvePath, SftpRangeReader, ChunkWriter };
