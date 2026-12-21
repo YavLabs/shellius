@@ -8,9 +8,12 @@ import FileList from '@/components/workspace/files/FileList';
 import UploadRow from '@/components/workspace/files/UploadRow';
 import NameDialog from '@/components/workspace/files/NameDialog';
 import useFileUploads from '@/hooks/useFileUploads';
+import { nextGroupId } from '@/hooks/useFileUploads';
+import { captureDrop, dropHasFolder, planUpload, treeFromCapturedDrop, treeFromFileList } from '@/lib/files/folderTree';
 import {
   listFiles,
   makeDirectory,
+  makeDirectories,
   renameFile,
   deleteFile,
   createDownloadTicket,
@@ -47,26 +50,6 @@ function readOnlyReasonFor(hub) {
     : 'Upload not granted on this access request';
 }
 
-/** Files from a drop, minus folders (folder upload is not supported). */
-function droppedFiles(dataTransfer) {
-  const items = Array.from(dataTransfer?.items || []);
-  if (items.length && typeof items[0].webkitGetAsEntry === 'function') {
-    let skipped = 0;
-    const files = [];
-    for (const item of items) {
-      if (item.kind !== 'file') continue;
-      const entry = item.webkitGetAsEntry();
-      if (entry?.isDirectory) {
-        skipped += 1;
-        continue;
-      }
-      const f = item.getAsFile();
-      if (f) files.push(f);
-    }
-    return { files, skipped };
-  }
-  return { files: Array.from(dataTransfer?.files || []), skipped: 0 };
-}
 
 /**
  * FilesPanel — right-hand panel in the Terminals workspace: browse, upload
@@ -105,6 +88,7 @@ function FilesPanel({ workspace, open = true, onClose }) {
   const [deleteTarget, setDeleteTarget] = useState(null);
 
   const fileInputRef = useRef(null);
+  const folderInputRef = useRef(null);
   const reqRef = useRef(0);
   const lastPathRef = useRef(new Map()); // sessionId → last folder shown
   const currentRef = useRef({ sessionId: null, path: null });
@@ -189,6 +173,39 @@ function FilesPanel({ workspace, open = true, onClose }) {
     uploads.add(sessionId, listing.path, ok);
   };
 
+  /**
+   * Folder upload (picker or drop): create the folders (mkdir -p), then queue
+   * the files with their relative paths; each top-level folder is one group.
+   * Existing folders are merged; an existing file asks Replace/Skip on its row.
+   */
+  const queueTree = async (tree) => {
+    if (!listing?.path) return;
+    const dir = listing.path;
+    const plan = planUpload(dir, tree);
+    const max = fileTransfer?.maxBytes;
+    const tooBig = plan.uploads.filter((u) => max && u.file.size > max);
+    const ok = plan.uploads.filter((u) => !(max && u.file.size > max));
+    if (tooBig.length) {
+      setNotice({ tone: 'error', text: `${tooBig.map((u) => u.name).join(', ')}: larger than the ${formatBytes(max)} limit.` });
+    }
+    try {
+      if (plan.mkdirs.length) await makeDirectories(sessionId, plan.mkdirs, { parents: true });
+    } catch (err) {
+      handleActionError(err, 'Could not create the folders.');
+      return;
+    }
+    const byRoot = new Map();
+    for (const u of ok) {
+      const key = u.relPath.includes('/') ? u.root : null;
+      if (!byRoot.has(key)) byRoot.set(key, []);
+      byRoot.get(key).push(u);
+    }
+    for (const [root, list] of byRoot) {
+      uploads.addMany(sessionId, list, root ? { groupId: nextGroupId(), groupName: root, groupDir: dir } : null);
+    }
+    if (plan.mkdirs.length) load(dir, { quiet: true });
+  };
+
   const download = async (entry, kind = 'file') => {
     setNotice(null);
     try {
@@ -235,9 +252,15 @@ function FilesPanel({ workspace, open = true, onClose }) {
       setNotice({ tone: 'error', text: `${readOnlyReason}.` });
       return;
     }
-    const { files, skipped } = droppedFiles(e.dataTransfer);
-    if (skipped) setNotice({ tone: 'info', text: 'Folders cannot be uploaded. Upload the files inside them instead.' });
-    queueFiles(files);
+    const captured = captureDrop(e.dataTransfer); // synchronous: items die with the event
+    if (!dropHasFolder(captured)) {
+      if (captured.entries.length) treeFromCapturedDrop(captured).then((tree) => queueFiles(tree.files.map((f) => f.file)));
+      else queueFiles(captured.files);
+      return;
+    }
+    treeFromCapturedDrop(captured)
+      .then(queueTree)
+      .catch((err) => setNotice({ tone: 'error', text: err.message || 'Could not read the dropped folder.' }));
   };
 
   const target = hub?.username || terminalTab?.username;
@@ -300,6 +323,7 @@ function FilesPanel({ workspace, open = true, onClose }) {
             onRefresh={() => load(listing.path)}
             onNewFolder={() => setNewFolderOpen(true)}
             onUpload={() => fileInputRef.current?.click()}
+            onUploadFolder={() => folderInputRef.current?.click()}
           />
           <PathBar path={listing.path} onNavigate={(p) => load(p)} />
           {mode === 'DOWNLOAD' && (
@@ -388,6 +412,19 @@ function FilesPanel({ workspace, open = true, onClose }) {
           onChange={(e) => {
             queueFiles(Array.from(e.target.files || []));
             e.target.value = '';
+          }}
+        />
+        <input
+          ref={folderInputRef}
+          type="file"
+          multiple
+          hidden
+          webkitdirectory=""
+          data-testid="files-upload-folder-input"
+          onChange={(e) => {
+            const tree = treeFromFileList(e.target.files);
+            e.target.value = '';
+            queueTree(tree);
           }}
         />
       </>

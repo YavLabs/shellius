@@ -1,0 +1,26 @@
+import { fileErrorCode, fileErrorMessage } from '@/lib/fileTransfer';
+
+/**
+ * Messages for the error codes the Files page backend added (as built,
+ * feat/files-page-backend). Kept here rather than in lib/fileTransfer.js so
+ * the parallel security-fix branch's edits there don't conflict; anything not
+ * listed falls through to fileErrorMessage.
+ */
+const FILES_MESSAGES = {
+  SFTP_UNAVAILABLE: 'This server does not offer SFTP, so Files cannot open it. Ask its administrator to enable the sftp subsystem in sshd.',
+  SFTP_PERMISSION_DENIED: 'Permission denied: the server does not let this account open that path.',
+  DELETE_LIMIT_EXCEEDED: 'Too much to delete in one go (too many files inside). Delete smaller folders, or use a terminal.',
+  INVALID_MOVE: 'That move is not possible: an item cannot go into itself, one of its own folders, or the folder it is already in.',
+  NOT_SAME_FOLDER: 'Items in one zip must all come from the same folder.',
+  TOO_MANY_ITEMS: 'Too many items selected for one zip (at most 1,000).',
+  INVALID_ACCESS_TYPE: 'Files-only access is for SSH servers. RDP access always opens a desktop.',
+  FILES_ONLY_POLICY: 'The policy for this server allows files-only access, so RDP is not available on it.',
+};
+
+export function filesErrorMessage(err, fallback) {
+  const code = fileErrorCode(err) || err?.response?.data?.error?.code;
+  if (code && FILES_MESSAGES[code]) return FILES_MESSAGES[code];
+  return fileErrorMessage(err, fallback);
+}
+
+export const FILES_ERROR_CODES = Object.keys(FILES_MESSAGES);

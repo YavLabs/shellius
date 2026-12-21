@@ -21,6 +21,7 @@ import {
   Keyboard,
   Lock,
   Radar,
+  FolderOpen,
 } from 'lucide-react';
 import { can, canAny } from '@/lib/permissions';
 import { ADMIN_PERMISSIONS, ADMIN_SECTIONS, canSeeSection, sectionKeyFromPath, sectionPath } from '@/lib/adminSections';
@@ -200,6 +201,7 @@ export function canAccessRoute(user, path) {
 export const NAV_ITEMS = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, to: '/' },
   { id: 'terminals', label: 'Terminals', icon: SquareTerminal, to: '/terminals' },
+  { id: 'files', label: 'Files', icon: FolderOpen, to: '/files', keywords: ['sftp', 'upload', 'download', 'file manager'] },
   { id: 'customers', label: 'Customers', icon: Building2, to: '/customers' },
   { id: 'servers', label: 'Servers', icon: Server, to: '/servers' },
   { id: 'access-requests', label: 'Access requests', icon: KeyRound, to: '/access-requests' },
@@ -264,6 +266,7 @@ export function matchesNavItem(item, query) {
 export const NAV_SEQUENCES = [
   { keys: ['g', 'd'], label: 'Go to dashboard', to: '/dashboard' },
   { keys: ['g', 't'], label: 'Go to terminals', to: '/terminals' },
+  { keys: ['g', 'f'], label: 'Go to files', to: '/files' },
   { keys: ['g', 's'], label: 'Go to servers', to: '/servers' },
   { keys: ['g', 'c'], label: 'Go to customers', to: '/customers' },
   { keys: ['g', 'a'], label: 'Go to access requests', to: '/access-requests' },

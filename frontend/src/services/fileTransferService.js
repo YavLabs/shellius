@@ -45,6 +45,51 @@ export const renameFile = (sessionId, { from, to, overwrite = false }) =>
 export const deleteFile = (sessionId, path) =>
   api.delete(filesBase(sessionId), { params: { path } }).then(unwrap);
 
+// ── Batch changes for the Files page (2.2.0-files-page.md "File API additions") ──
+
+/** Contract cap on one batch mkdir. */
+export const MKDIR_BATCH_MAX = 500;
+
+/**
+ * POST /sessions/:id/files/mkdir { paths, parents: true } → { entries }.
+ * `mkdir -p` semantics: folders that already exist are not an error. Lists
+ * longer than the contract's 500 are sent in several requests, in order
+ * (parents always precede their children within the list the caller gives).
+ */
+export async function makeDirectories(sessionId, paths, { parents = true } = {}) {
+  const list = [...new Set((paths || []).filter(Boolean))];
+  const entries = [];
+  for (let i = 0; i < list.length; i += MKDIR_BATCH_MAX) {
+    const chunk = list.slice(i, i + MKDIR_BATCH_MAX);
+    // eslint-disable-next-line no-await-in-loop
+    const data = await api.post(`${filesBase(sessionId)}/mkdir`, { paths: chunk, parents }).then(unwrap);
+    entries.push(...(data?.entries || []));
+  }
+  return entries;
+}
+
+/**
+ * POST /sessions/:id/files/move { paths, to, overwrite } →
+ * { moved: [...], failed: [{ path, code, message }] }. FULL only. Moving a
+ * folder into itself or its own child is refused (INVALID_MOVE).
+ */
+export const moveFiles = (sessionId, { paths, to, overwrite = false }) =>
+  api.post(`${filesBase(sessionId)}/move`, { paths, to, overwrite }).then((r) => {
+    const d = unwrap(r) || {};
+    return { moved: d.moved || [], failed: d.failed || [] };
+  });
+
+/**
+ * DELETE /sessions/:id/files with body { paths, recursive } →
+ * { deleted: [...], failed: [...] }. `recursive: true` removes non-empty
+ * folders (never follows symlinks). FULL only.
+ */
+export const deleteFiles = (sessionId, { paths, recursive = false }) =>
+  api.delete(filesBase(sessionId), { data: { paths, recursive } }).then((r) => {
+    const d = unwrap(r) || {};
+    return { deleted: d.deleted || [], failed: d.failed || [] };
+  });
+
 // ── Chunked uploads (FULL mode only) ────────────────────────────────────────
 
 /** POST /sessions/:id/files/uploads { path, size, overwrite } → { uploadId, chunkBytes, chunkCount, partPath } */
@@ -83,9 +128,19 @@ export const abortUpload = (sessionId, uploadId) => api.delete(uploadBase(sessio
 /**
  * POST /sessions/:id/files/download-ticket { path, kind: 'file'|'zip' }
  * → { ticket, url, expiresAt, size? }. The url is the credential (10 min).
+ * Several items as one zip: `{ kind: 'zip', paths: [...] }` (same parent
+ * folder, max 1,000) — see createZipTicket.
  */
-export const createDownloadTicket = (sessionId, { path, kind = 'file' }) =>
-  api.post(`${filesBase(sessionId)}/download-ticket`, { path, kind }).then(unwrap);
+export const createDownloadTicket = (sessionId, { path, paths, kind = 'file' }) =>
+  api
+    .post(`${filesBase(sessionId)}/download-ticket`, paths ? { kind: 'zip', paths } : { path, kind })
+    .then(unwrap);
+
+/** Contract cap on a multi-path zip. */
+export const ZIP_PATHS_MAX = 1000;
+
+/** One zip of several items from the same folder → `<parent>-<n>-items.zip`. */
+export const createZipTicket = (sessionId, paths) => createDownloadTicket(sessionId, { paths, kind: 'zip' });
 
 // ── Org settings ────────────────────────────────────────────────────────────
 
@@ -109,12 +164,16 @@ export default {
   makeDirectory,
   renameFile,
   deleteFile,
+  makeDirectories,
+  moveFiles,
+  deleteFiles,
   createUpload,
   uploadChunk,
   getUpload,
   completeUpload,
   abortUpload,
   createDownloadTicket,
+  createZipTicket,
   getFileTransferSettings,
   updateFileTransferSettings,
 };

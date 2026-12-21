@@ -31,6 +31,7 @@ const routeNames = {
   '/install-cli': 'Install CLI',
   '/keystore': 'Keystore',
   '/terminals': 'Terminals',
+  '/files': 'Files',
   '/connections': 'Recent connections',
   '/connect': 'Connect',
   '/activity': 'Activity',

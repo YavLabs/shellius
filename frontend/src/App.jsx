@@ -28,6 +28,7 @@ import AuditLog from './pages/AuditLog';
 import Notifications from './pages/Notifications';
 import Terminal from './pages/Terminal';
 import Terminals from './pages/Terminals';
+import Files from './pages/Files';
 import Connections from './pages/Connections';
 import ConnectHub from './pages/ConnectHub';
 import ActivityHub from './pages/ActivityHub';
@@ -83,6 +84,7 @@ function App() {
                   <Route index element={<Dashboard />} />
                   <Route path="/dashboard" element={<Dashboard />} />
                   <Route path="/terminals" element={<Terminals />} />
+                  <Route path="/files" element={<Files />} />
                   <Route path="/connections" element={<Connections />} />
                   {/* Phone bottom-navigation hubs (lib/mobileNav.js); plain pages on desktop. */}
                   <Route path="/connect" element={<ConnectHub />} />

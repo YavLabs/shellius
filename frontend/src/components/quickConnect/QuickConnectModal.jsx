@@ -192,6 +192,13 @@ function QuickConnectModal({ open, onClose, prefill }) {
         expectedHostKey: expectedHostKey.trim() || undefined,
       });
       const label = `${username.trim() || 'user'}@${host.trim()}`;
+      // Opened from the Files page: hand the ticket back instead of opening a
+      // terminal tab (it becomes a Files session there).
+      if (typeof prefill?.onTicket === 'function') {
+        onClose();
+        prefill.onTicket({ ticket: resp.ticket, label, host: host.trim(), username: username.trim() });
+        return;
+      }
       // Opened from a tab's recovery card ("Quick Connect again"): reconnect in
       // that same tab so it keeps its place and split.
       const replaceTabId = prefill?.replaceTabId;
