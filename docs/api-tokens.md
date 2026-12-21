@@ -75,6 +75,7 @@ Blocked on prefix, before any database work
 | `/api/auth`, `/api/mfa`, `/api/settings/mfa`, `/api/auth/sso` | a token is not a login, and must not weaken the controls that protect accounts |
 | `/api/vault` | another person's personal vault, never |
 | `/api/terminal` | interactive shells belong to people |
+| `/api/files` | so do Files page sessions (SFTP on a person's access) |
 | `/api/tokens`, `/api/service-accounts` | a token must never mint or revoke a credential |
 
 One exception: `GET /api/auth/me`, because machines legitimately need a
