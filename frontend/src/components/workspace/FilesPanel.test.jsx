@@ -12,6 +12,7 @@ import { render, screen, waitFor, fireEvent, act, within } from '@testing-librar
 const svc = vi.hoisted(() => ({
   listFiles: vi.fn(),
   makeDirectory: vi.fn(),
+  makeDirectories: vi.fn(),
   renameFile: vi.fn(),
   deleteFile: vi.fn(),
   createDownloadTicket: vi.fn(),
@@ -250,6 +251,37 @@ describe('FilesPanel', () => {
     fireEvent.click(within(dialog).getByText('Delete'));
     await waitFor(() => expect(svc.deleteFile).toHaveBeenCalledWith('s1', '/home/ithadmin/logs'));
     expect(await screen.findByRole('alert')).toHaveTextContent(/not empty/);
+  });
+
+  it('dropping a folder creates its folders, then uploads the files with their paths', async () => {
+    svc.listFiles.mockResolvedValue(listing('FULL'));
+    svc.makeDirectories.mockResolvedValue([]);
+    renderPanel(workspace());
+    await screen.findByText('app.log');
+    const fileEntry = (name) => ({ name, isFile: true, isDirectory: false, file: (ok) => ok(new File(['x'], name)) });
+    const dirEntry = (name, children) => {
+      let done = false;
+      return {
+        name,
+        isFile: false,
+        isDirectory: true,
+        createReader: () => ({
+          readEntries: (ok) => {
+            ok(done ? [] : children);
+            done = true;
+          },
+        }),
+      };
+    };
+    const site = dirEntry('site', [fileEntry('index.html'), dirEntry('css', [fileEntry('a.css')])]);
+    fireEvent.drop(screen.getByRole('complementary', { name: 'Files' }), {
+      dataTransfer: { types: ['Files'], files: [], items: [{ kind: 'file', webkitGetAsEntry: () => site }] },
+    });
+    await waitFor(() =>
+      expect(svc.makeDirectories).toHaveBeenCalledWith('s1', ['/home/ithadmin/site', '/home/ithadmin/site/css'], { parents: true })
+    );
+    await waitFor(() => expect(up.created).toHaveLength(2));
+    expect(up.created.map((u) => u.opts.path).sort()).toEqual(['/home/ithadmin/site/css/a.css', '/home/ithadmin/site/index.html']);
   });
 
   it('RDP tab: says file transfer is SSH only', () => {

@@ -1,4 +1,4 @@
-import { ArrowUp, FolderPlus, Home, RefreshCw, Upload } from 'lucide-react';
+import { ArrowUp, FolderPlus, FolderUp, Home, RefreshCw, Upload } from 'lucide-react';
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 
@@ -32,7 +32,7 @@ export function ToolButton({ label, onClick, disabled = false, disabledReason, c
  * and new folder are disabled (with the reason as tooltip) unless the session
  * is in FULL mode.
  */
-function FilesToolbar({ canModify, readOnlyReason, atRoot, refreshing, onHome, onUp, onRefresh, onNewFolder, onUpload }) {
+function FilesToolbar({ canModify, readOnlyReason, atRoot, refreshing, onHome, onUp, onRefresh, onNewFolder, onUpload, onUploadFolder }) {
   return (
     <div className="flex items-center gap-0.5">
       <ToolButton label="Home folder" onClick={onHome}>
@@ -51,6 +51,11 @@ function FilesToolbar({ canModify, readOnlyReason, atRoot, refreshing, onHome, o
         <ToolButton label="Upload files" onClick={onUpload} disabled={!canModify} disabledReason={readOnlyReason}>
           <Upload className="h-3.5 w-3.5" />
         </ToolButton>
+        {onUploadFolder && (
+          <ToolButton label="Upload folder" onClick={onUploadFolder} disabled={!canModify} disabledReason={readOnlyReason}>
+            <FolderUp className="h-3.5 w-3.5" />
+          </ToolButton>
+        )}
       </div>
     </div>
   );
