@@ -307,3 +307,54 @@ describe('recursive delete (finding 3, INFO batch budget)', () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// Finding 4 — drag tickets
+// ---------------------------------------------------------------------------
+
+describe('drag tickets (finding 4)', () => {
+  live('purpose "drag": one file, 60 s, one redemption', async () => {
+    const s = await openSession('DOWNLOAD');
+    await fsp.writeFile(s.local(`${HOME}/d.txt`), 'drag me');
+    await fsp.mkdir(s.local(`${HOME}/dir`));
+    const t = await auth(request(app).post(`${api(s)}/files/download-ticket`)).send({ path: 'd.txt', purpose: 'drag' });
+    expect(t.status).toBe(200);
+    expect(t.body.data).toMatchObject({ purpose: 'drag', singleUse: true });
+    const ttl = await redis.ttl(`ft:dl:${t.body.data.ticket}`);
+    expect(ttl).toBeGreaterThan(50);
+    expect(ttl).toBeLessThanOrEqual(60);
+    expect(new Date(t.body.data.expiresAt).getTime() - Date.now()).toBeLessThanOrEqual(60_000);
+
+    const first = await request(app).get(t.body.data.url);
+    expect(first.status).toBe(200);
+    expect(first.text || first.body.toString()).toBe('drag me');
+    const second = await request(app).get(t.body.data.url);
+    expect(second.status).toBe(401);
+    expect(second.body.error.code).toBe('TICKET_INVALID');
+
+    // Files only, never zips or selections.
+    expect((await auth(request(app).post(`${api(s)}/files/download-ticket`)).send({ path: 'dir', kind: 'zip', purpose: 'drag' })).status).toBe(400);
+    expect((await auth(request(app).post(`${api(s)}/files/download-ticket`)).send({ paths: ['d.txt'], kind: 'zip', purpose: 'drag' })).status).toBe(400);
+    expect((await auth(request(app).post(`${api(s)}/files/download-ticket`)).send({ path: 'd.txt', purpose: 'other' })).status).toBe(400);
+
+    // An ordinary ticket is still reusable (resume).
+    const plain = await auth(request(app).post(`${api(s)}/files/download-ticket`)).send({ path: 'd.txt' });
+    expect((await request(app).get(plain.body.data.url)).status).toBe(200);
+    expect((await request(app).get(plain.body.data.url)).status).toBe(200);
+  });
+
+  live('drag tickets have their own rate-limit bucket', async () => {
+    const third = await createTestUser(org.id, { role: 'member', name: 'Drag Hammer' });
+    const thirdJwt = generateAccessToken({ userId: third.id, orgId: org.id });
+    const s = await openSession('DOWNLOAD', { owner: third });
+    await fsp.writeFile(s.local(`${HOME}/x.txt`), 'x');
+    let last;
+    for (let i = 0; i < 31; i += 1) {
+      last = await auth(request(app).post(`${api(s)}/files/download-ticket`), thirdJwt).send({ path: 'x.txt', purpose: 'drag' });
+    }
+    expect(last.status).toBe(429);
+    // Downloads are unaffected.
+    const dl = await auth(request(app).post(`${api(s)}/files/download-ticket`), thirdJwt).send({ path: 'x.txt' });
+    expect(dl.status).toBe(200);
+  }, 30000);
+});

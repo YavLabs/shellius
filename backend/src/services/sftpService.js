@@ -74,6 +74,10 @@ const ZIP_EXTRA_ENTRIES = 10000;
 const ZIP_WALK_CACHE_PER_SESSION = 4;
 export const UPLOAD_TTL_SECONDS = 24 * 60 * 60;
 export const TICKET_TTL_SECONDS = 10 * 60;
+// purpose "drag" (security review #2, finding 4): a link that may end up in
+// another page or app when a drag is dropped there, so it is short-lived
+// and redeemable once.
+export const DRAG_TICKET_TTL_SECONDS = 60;
 const FILE_TRANSFERS_CAP = 500; // Session.metadata.fileTransfers
 const MAX_PATH_LENGTH = 4096;
 const SYMLINK_LOOKUPS_MAX = 500; // readlink calls per listing
@@ -2023,9 +2027,14 @@ function rememberWalk(st, ticket, walk) {
 }
 
 /** POST /sessions/:id/files/download-ticket */
-export async function createDownloadTicket(sessionId, owner, { path, paths, kind = 'file' }) {
+export async function createDownloadTicket(sessionId, owner, { path, paths, kind = 'file', purpose = 'download' }) {
   const multi = Array.isArray(paths);
   if (multi && kind !== 'zip') throw new ApiError(400, 'Several items can only be downloaded as a zip', { code: 'INVALID_PATH' });
+  const drag = purpose === 'drag';
+  if (drag && (multi || kind !== 'file')) {
+    throw new ApiError(400, 'A drag ticket is for one file', { code: 'INVALID_PATH' });
+  }
+  const ttlSeconds = drag ? DRAG_TICKET_TTL_SECONDS : TICKET_TTL_SECONDS;
   const action = kind === 'zip' ? ACTIONS.download_zip : ACTIONS.download;
   const { rec, settings, sftp, home } = await context(sessionId, owner, {
     need: 'DOWNLOAD',
@@ -2093,7 +2102,7 @@ export async function createDownloadTicket(sessionId, owner, { path, paths, kind
   assertLive(rec);
 
   const ticket = crypto.randomBytes(32).toString('base64url');
-  const expiresAt = new Date(Date.now() + TICKET_TTL_SECONDS * 1000);
+  const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
   await redis
     .multi()
     .hset(TICKET_KEY(ticket), {
@@ -2103,10 +2112,11 @@ export async function createDownloadTicket(sessionId, owner, { path, paths, kind
       path: target,
       kind,
       ...(multi ? { names: JSON.stringify(selection.names) } : {}),
+      ...(drag ? { singleUse: '1' } : {}),
       ip: owner.ip || '',
       userAgent: owner.userAgent || '',
     })
-    .expire(TICKET_KEY(ticket), TICKET_TTL_SECONDS)
+    .expire(TICKET_KEY(ticket), ttlSeconds)
     .exec();
   if (rec.ended) {
     await redis.del(TICKET_KEY(ticket)).catch(() => {});
@@ -2121,6 +2131,7 @@ export async function createDownloadTicket(sessionId, owner, { path, paths, kind
     ticket,
     url: `/api/file-download?t=${encodeURIComponent(ticket)}`,
     expiresAt: expiresAt.toISOString(),
+    ...(drag ? { purpose: 'drag', singleUse: true } : {}),
     ...(extra.size !== undefined ? { size: extra.size } : {}),
     ...(extra.fileCount !== undefined ? { fileCount: extra.fileCount } : {}),
     ...(multi ? { filename: `${selectionZipName(target, selection.names.length)}.zip`, itemCount: selection.names.length } : {}),
@@ -2133,7 +2144,8 @@ function ticketInvalid() {
 
 /**
  * Resolve a ticket into a live, still-permitted download. Reusable for its
- * 10 minutes (Range resume opens many requests) but only while its hub
+ * 10 minutes (Range resume opens many requests; a drag ticket: once, within
+ * 60 s) but only while its hub
  * session lives and the mode still allows downloads, and only from the
  * client address that first redeemed it: a link that leaks (copied into a
  * chat, a proxy log) is useless from anywhere else.
@@ -2155,6 +2167,11 @@ async function redeemTicket(ticket, clientIp) {
   if (meta.boundIp !== ip) {
     logger.warn('sftpService: download ticket used from a second address', { sessionId: meta.sessionId });
     throw ticketInvalid();
+  }
+  // Drag tickets: one redemption, then gone (no Range resume).
+  if (meta.singleUse === '1') {
+    const first = await redis.hsetnx(TICKET_KEY(ticket), 'redeemed', '1');
+    if (first !== 1) throw ticketInvalid();
   }
   const owner = { userId: meta.userId, orgId: meta.orgId, ip: meta.ip || null, userAgent: meta.userAgent || undefined };
   return { meta, owner };

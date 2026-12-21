@@ -7,10 +7,7 @@ import {
   autoScrollDelta,
   springStep,
   dragPayload,
-  parseDragPayload,
   dragLabel,
-  downloadUrlValue,
-  supportsDownloadUrl,
 } from './dnd';
 
 describe('dnd rules', () => {
@@ -68,25 +65,20 @@ describe('dnd rules', () => {
     expect(r.state.target).toBeNull();
   });
 
-  it('payload round-trips and rejects foreign data', () => {
+  it('the payload is a plain in-memory object', () => {
     const p = dragPayload({ sessionId: 's1', paths: ['/a'], sourceDir: '/' });
-    expect(parseDragPayload(JSON.stringify(p))).toEqual(p);
-    expect(parseDragPayload('{"x":1}')).toBeNull();
-    expect(parseDragPayload('not json')).toBeNull();
+    expect(p).toEqual({ v: 1, sessionId: 's1', paths: ['/a'], sourceDir: '/' });
   });
 
-  it('labels and DownloadURL format', () => {
+  it('labels', () => {
     expect(dragLabel(['a.txt'])).toBe('a.txt');
     expect(dragLabel(['a', 'b', 'c'])).toBe('3 items');
-    expect(downloadUrlValue('a:b.txt', 'https://x/api/file-download?t=1')).toBe(
-      'application/octet-stream:a_b.txt:https://x/api/file-download?t=1'
-    );
   });
 
-  it('DownloadURL support is Chromium only', () => {
-    expect(supportsDownloadUrl({ userAgentData: { brands: [{ brand: 'Chromium' }] } })).toBe(true);
-    expect(supportsDownloadUrl({ userAgent: 'Mozilla/5.0 Firefox/130.0' })).toBe(false);
-    expect(supportsDownloadUrl({ userAgent: 'Mozilla/5.0 Chrome/130.0 Safari/537.36' })).toBe(true);
-    expect(supportsDownloadUrl(null)).toBe(false);
+  it('no drag-out helpers are exported any more (no DownloadURL, no payload parsing)', async () => {
+    const mod = await import('./dnd');
+    expect(mod.downloadUrlValue).toBeUndefined();
+    expect(mod.supportsDownloadUrl).toBeUndefined();
+    expect(mod.parseDragPayload).toBeUndefined();
   });
 });

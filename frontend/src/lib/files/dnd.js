@@ -3,8 +3,8 @@ import { parentPath } from '@/lib/fileTransfer';
 /**
  * Drag-and-drop rules for the Files page, framework-free so they are unit
  * tested (2.2.0-files-page.md "Drag and drop"). Native HTML5 DnD: the only
- * kind of drag that can carry files in from the desktop, and the only one
- * Chromium lets out to the desktop (DownloadURL).
+ * kind of drag that can carry files in from the desktop. Nothing is dragged
+ * out (no DownloadURL, no paths in the dataTransfer).
  *
  * Telling drags apart: during dragenter/dragover the browser only exposes
  * `dataTransfer.types`, never the data. Internal drags set INTERNAL_MIME;
@@ -92,41 +92,15 @@ export function springStep(state, target, now, delay = SPRING_LOAD_MS) {
   return { state, fire: null };
 }
 
-/** What an internal drag carries (also set as JSON under INTERNAL_MIME). */
+/** What an internal drag carries — kept in memory only (useFilesDnd), never in the dataTransfer. */
 export function dragPayload({ sessionId, paths, sourceDir }) {
   return { v: 1, sessionId, paths: [...paths], sourceDir };
-}
-
-export function parseDragPayload(text) {
-  try {
-    const p = JSON.parse(text);
-    if (p && p.v === 1 && typeof p.sessionId === 'string' && Array.isArray(p.paths)) return p;
-  } catch {
-    /* not ours */
-  }
-  return null;
 }
 
 /** "Move 3 items" / "Move notes.txt" — the drag preview and live region text. */
 export function dragLabel(names) {
   if (!names?.length) return '';
   return names.length === 1 ? names[0] : `${names.length} items`;
-}
-
-/**
- * Chromium's drag-out-to-desktop: `DownloadURL` = "mime:filename:absoluteUrl".
- * Colons in the file name would break the format, so they are replaced.
- */
-export function downloadUrlValue(filename, absoluteUrl, mime = 'application/octet-stream') {
-  return `${mime}:${String(filename).replace(/:/g, '_')}:${absoluteUrl}`;
-}
-
-/** Feature check: only Chromium-based browsers honour DownloadURL. */
-export function supportsDownloadUrl(nav = typeof navigator !== 'undefined' ? navigator : null) {
-  if (!nav) return false;
-  const brands = nav.userAgentData?.brands;
-  if (Array.isArray(brands)) return brands.some((b) => /Chromium|Google Chrome|Microsoft Edge/i.test(b.brand));
-  return /Chrome\/|Chromium\/|Edg\//.test(nav.userAgent || '') && !/Firefox\//.test(nav.userAgent || '');
 }
 
 /** Coarse pointer (touch) devices: no drag-and-drop, menus instead. */
