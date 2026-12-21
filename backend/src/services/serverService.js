@@ -592,10 +592,21 @@ export async function bulkUpdate(orgId, serverIds, patch = {}, scope) {
   // Scope the `where` too, not just validate the target: out-of-scope ids in
   // `serverIds` must be silently skipped (updateMany just won't match them),
   // so `updated` only ever counts rows the caller could actually see.
+  // Servers that actually change customer, found before the write: their
+  // open sessions were scope-checked against the old customer.
+  const moved = data.customerId
+    ? (
+        await prisma.server.findMany({
+          where: { id: { in: serverIds }, orgId, ...serverScopeWhere(scope), NOT: { customerId: data.customerId } },
+          select: { id: true },
+        })
+      ).map((sv) => sv.id)
+    : [];
   const result = await prisma.server.updateMany({
     where: { id: { in: serverIds }, orgId, ...serverScopeWhere(scope) },
     data,
   });
+  if (moved.length) await terminalService.endSessionsForServerMove(orgId, moved);
   return { updated: result.count };
 }
 

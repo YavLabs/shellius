@@ -65,6 +65,7 @@ import * as sshConnect from './sshConnect.js';
 import * as wsTicketService from './wsTicketService.js';
 import * as hub from './terminalHub.js';
 import * as target from './connectionTarget.js';
+import { resolveScope } from '../lib/scope.js';
 import GuacamoleLite from 'guacamole-lite';
 
 const GUACD_HOST = process.env.GUACD_HOST || '127.0.0.1';
@@ -1026,6 +1027,69 @@ export async function endSessionsForScopeChange(orgId, userIds) {
   return ended;
 }
 
+/**
+ * Servers moved to another customer: a live session on them was only
+ * scope-checked when it was opened, so end the sessions (terminal, Files and
+ * RDP) of every user who can no longer see the server under its new
+ * customer. Users whose scope still covers it (unscoped admins, or scoped
+ * users who also have the new customer) keep theirs. Best-effort, never
+ * throws.
+ *
+ * @param {string} orgId
+ * @param {string[]} serverIds - servers whose customer just changed
+ * @returns {Promise<number>} sessions ended
+ */
+export async function endSessionsForServerMove(orgId, serverIds) {
+  const ids = [...new Set(serverIds || [])];
+  if (!ids.length) return 0;
+  let ended = 0;
+  try {
+    const [servers, sessions] = await Promise.all([
+      prisma.server.findMany({ where: { orgId, id: { in: ids } }, select: { id: true, customerId: true } }),
+      prisma.session.findMany({
+        where: { orgId, status: 'ACTIVE', serverId: { in: ids } },
+        select: { id: true, userId: true, serverId: true, sessionType: true },
+      }),
+    ]);
+    const serverById = new Map(servers.map((sv) => [sv.id, sv]));
+    const scopeByUser = new Map();
+    for (const sess of sessions) {
+      if (!scopeByUser.has(sess.userId)) {
+        const user = await prisma.user.findFirst({
+          where: { id: sess.userId, orgId },
+          select: { id: true, role: true, accessScope: true },
+        });
+        scopeByUser.set(sess.userId, user ? await resolveScope(user) : null);
+      }
+      const scope = scopeByUser.get(sess.userId);
+      // A deleted user (null scope) has no business keeping a session either.
+      if (scope && target.inScopeServer(scope, serverById.get(sess.serverId))) continue;
+      try {
+        if (hub.has(sess.id)) {
+          if (await hub.end(sess.id, 'scope_changed')) ended += 1;
+          continue;
+        }
+        const conn = rdpConnBySession.get(sess.id);
+        if (conn) {
+          rdpConnBySession.delete(sess.id);
+          rdpSessionByConn.forEach((sid, connId) => {
+            if (sid === sess.id) rdpSessionByConn.delete(connId);
+          });
+          try { conn.close(); } catch { /* ignore */ }
+        }
+        await sessionService.end(sess.id, { status: 'TERMINATED', metadataPatch: { endReason: 'scope_changed' } });
+        ended += 1;
+      } catch (err) {
+        logger.warn('terminalService: endSessionsForServerMove: failed to end session', { sessionId: sess.id, error: err.message });
+      }
+    }
+  } catch (err) {
+    logger.warn('terminalService: endSessionsForServerMove failed', { orgId, error: err.message });
+  }
+  if (ended) logger.info('terminalService: ended sessions after server move', { orgId, servers: ids.length, count: ended });
+  return ended;
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -1056,5 +1120,6 @@ export default {
   terminateActiveSessionsFor,
   endAllSessionsForUser,
   endSessionsForScopeChange,
+  endSessionsForServerMove,
   reconcileOrphanedSessions,
 };
