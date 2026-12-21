@@ -119,6 +119,18 @@ async function waitForAudits(where, count = 1, timeoutMs = 5000) {
   }
 }
 
+// The session-history entry (metadata.fileTransfers) is written after the
+// download's audit row, so waiting for the audit is not enough: poll for it.
+async function waitForTransfers(sessionId, count = 1, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const row = await prisma.session.findUnique({ where: { id: sessionId } });
+    const list = Array.isArray(row?.metadata?.fileTransfers) ? row.metadata.fileTransfers : [];
+    if (list.length >= count || Date.now() > deadline) return list;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
 async function lastAudit(action, sessionId) {
   return prisma.auditLog.findFirst({ where: { orgId: org.id, action, resourceId: sessionId }, orderBy: { createdAt: 'desc' } });
 }
@@ -640,8 +652,7 @@ describe('downloads', () => {
     const elsewhere = await request(app).get(t.body.data.url).set('X-Forwarded-For', '203.0.113.7');
     expect(elsewhere.status).toBe(401);
     expect(elsewhere.body.error.code).toBe('TICKET_INVALID');
-    const session = await prisma.session.findUnique({ where: { id: s.id } });
-    expect(session.metadata.fileTransfers).toHaveLength(1);
+    expect(await waitForTransfers(s.id)).toHaveLength(1);
 
     // Forged / expired.
     expect((await request(app).get('/api/file-download?t=abc')).body.error.code).toBe('TICKET_INVALID');
@@ -1026,8 +1037,7 @@ describe('zip pre-walk is bounded and gated (#3)', () => {
     await request(app).get(t.body.data.url).buffer(true).parse(binary);
     const rows = await waitForAudits({ orgId: org.id, action: 'session.file.download_zip', resourceId: s.id }, 2);
     expect(rows).toHaveLength(2);
-    const session = await prisma.session.findUnique({ where: { id: s.id } });
-    expect(session.metadata.fileTransfers).toHaveLength(1);
+    expect(await waitForTransfers(s.id)).toHaveLength(1);
   });
 
   live('download-ticket is rate limited per user', async () => {
