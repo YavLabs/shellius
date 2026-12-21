@@ -23,6 +23,7 @@ import ConfirmDialog from '@/components/shared/ConfirmDialog';
 import FilteredEmptyState from '@/components/shared/FilteredEmptyState';
 import { appliedFilterCount, clearedFilterValues } from '@/lib/filters';
 import SessionPlayer from '@/components/sessions/SessionPlayer';
+import SessionTransfers from '@/components/sessions/SessionTransfers';
 import RdpSessionPlayer from '../components/sessions/RdpSessionPlayer.jsx';
 import PageHeader from '@/components/common/PageHeader';
 import ConnectModal from '@/components/servers/ConnectModal';
@@ -416,6 +417,7 @@ function SessionDetailDrawer({ sessionId, open, onClose, currentUser, sessionCon
           )}
         </dl>
       )}
+      {!loading && session && <SessionTransfers transfers={session.metadata?.fileTransfers} />}
       {!loading && session && (session.recordingKey || session.recordingPath) && !can(currentUser, 'sessions.view_recordings') && (
         <p className="mt-4 text-xs text-muted-foreground">
           A recording exists for this session. Watching recordings needs its own permission.
