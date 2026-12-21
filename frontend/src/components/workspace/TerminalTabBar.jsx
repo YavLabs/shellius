@@ -19,6 +19,7 @@ import {
   Maximize2,
   Ungroup,
   Monitor,
+  FolderOpen,
 } from 'lucide-react';
 import {
   DropdownMenu,
@@ -407,7 +408,17 @@ function WorkspaceItem({ item, index, active, onSelect, workspace, onEndAll, dra
  * row and per-pane header bars (item 3 of the workspace redesign): a single
  * slim bar for everything.
  */
-function TerminalTabBar({ tabs, activeTabId, onSelect, workspace, onNewConnection, sessionsOpen, onToggleSessions }) {
+function TerminalTabBar({
+  tabs,
+  activeTabId,
+  onSelect,
+  workspace,
+  onNewConnection,
+  sessionsOpen,
+  onToggleSessions,
+  filesOpen = false,
+  onToggleFiles,
+}) {
   const [endTarget, setEndTarget] = useState(null);
   const [dragTabId, setDragTabId] = useState(null);
   const [insertBefore, setInsertBefore] = useState(null);
@@ -616,6 +627,27 @@ function TerminalTabBar({ tabs, activeTabId, onSelect, workspace, onNewConnectio
                 })}
               </DropdownMenuContent>
             </DropdownMenu>
+
+            {onToggleFiles && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    onClick={onToggleFiles}
+                    aria-label="Toggle files panel"
+                    aria-pressed={filesOpen}
+                    className={cn(
+                      'flex h-8 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-foreground/[0.07] hover:text-foreground',
+                      filesOpen && 'bg-foreground/[0.10] text-foreground'
+                    )}
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    Files
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">Browse, upload and download files on this tab&apos;s server</TooltipContent>
+              </Tooltip>
+            )}
 
             <Tooltip>
               <TooltipTrigger asChild>
