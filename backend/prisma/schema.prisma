@@ -752,6 +752,21 @@ enum SubjectType {
   ROLE
 }
 
+// Per-policy Files-panel rule (web terminal SFTP).
+enum FileTransferPolicy {
+  DISABLED
+  DOWNLOAD_ONLY
+  UPLOAD_ON_REQUEST
+  FULL
+}
+
+// Effective mode of one approved access request / live session.
+enum FileTransferMode {
+  NONE
+  DOWNLOAD
+  FULL
+}
+
 model AccessPolicy {
   id                 String       @id @default(cuid())
   orgId              String       @map("org_id")
@@ -771,6 +786,10 @@ model AccessPolicy {
   osProvisioning     Json         @default("{}") @map("os_provisioning")
   allowKeyDownload   Boolean      @default(false) @map("allow_key_download")
   isBreakGlass       Boolean      @default(false) @map("is_break_glass")
+  // What the web terminal's Files panel may do on sessions this policy
+  // grants (docs/plans/2.2.0-file-transfer.md section E). Download-only
+  // unless the policy says otherwise.
+  fileTransfer       FileTransferPolicy @default(DOWNLOAD_ONLY) @map("file_transfer")
   // Approver routing: when a request matched by this policy needs approval,
   // these define WHO may approve. Empty across all three = fall back to the
   // requester's manager (legacy behaviour). Any one resolved approver can act.
@@ -824,6 +843,13 @@ model AccessRequest {
   revokedReason      String?             @map("revoked_reason")
   certificateId      String?             @map("certificate_id")
   breakGlass         Boolean             @default(false) @map("break_glass")
+  // "I need to upload files" on the request form; only matters when the
+  // matched policy is UPLOAD_ON_REQUEST.
+  fileUploadRequested Boolean            @default(false) @map("file_upload_requested")
+  // Effective Files-panel mode, fixed at approval time from the policy and
+  // the request (accessRequestService). Null while PENDING; null on an
+  // APPROVED row means "approved before 2.2.0" and is read as DOWNLOAD.
+  fileTransferMode   FileTransferMode?   @map("file_transfer_mode")
   createdAt          DateTime            @default(now()) @map("created_at")
   updatedAt          DateTime            @updatedAt @map("updated_at")
 

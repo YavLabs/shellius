@@ -66,6 +66,8 @@ import * as sshConnect from './sshConnect.js';
 import * as quickConnectService from './quickConnectService.js';
 import * as wsTicketService from './wsTicketService.js';
 import * as hub from './terminalHub.js';
+import { getFileTransferSettings } from './orgService.js';
+import { modeForAccessRequest, modeFromSetting } from './fileTransferRules.js';
 import GuacamoleLite from 'guacamole-lite';
 import { permissionsForUser } from './roleService.js';
 import { resolveScope, isUnscoped } from '../lib/scope.js';
@@ -213,6 +215,17 @@ async function openRecordingWriter(sessionId, orgId, { rows, cols }) {
             sessionId,
             error: err.message,
           });
+        }
+      },
+      // asciinema v2 marker event — the file transfers (2.2.0) become
+      // chapters in the player. Label only: a path and a size, never content.
+      marker(label) {
+        if (closed) return;
+        try {
+          const elapsed = (Date.now() - startTs) / 1000;
+          passThrough.write(JSON.stringify([elapsed, 'm', String(label)]) + '\n');
+        } catch (err) {
+          logger.warn('terminalService: recording marker error', { sessionId, error: err.message });
         }
       },
       async waitUpload() {
@@ -699,6 +712,7 @@ async function runSsh2Session(ws, req, { connect, pinServer, sessionMeta, rows, 
     }
 
     const recordingWriter = await openRecordingWriter(sessionId, orgId, { rows, cols });
+    const fileTransfer = await resolveFileTransfer(orgId, sessionMeta);
 
     hub.create({
       id: sessionId,
@@ -723,6 +737,7 @@ async function runSsh2Session(ws, req, { connect, pinServer, sessionMeta, rows, 
       },
       connectSpec: buildConnectSpec(sessionMeta),
       accessRequestExpiresAt: sessionMeta.accessRequestExpiresAt || null,
+      fileTransfer,
     });
 
     hub.addSocket(sessionId, ws);
@@ -759,6 +774,28 @@ async function runSsh2Session(ws, req, { connect, pinServer, sessionMeta, rows, 
         .catch(() => {});
     }
   });
+}
+
+/**
+ * Files-panel mode for a new hub session (docs/plans/2.2.0-file-transfer-
+ * contract.md section 2): the access request's effective mode, or the org's
+ * Quick Connect mode. A settings read failure gives NONE — never more access
+ * than intended because the DB hiccupped.
+ */
+async function resolveFileTransfer(orgId, sessionMeta) {
+  try {
+    const settings = await getFileTransferSettings(orgId);
+    const mode = sessionMeta.authMethod === 'quick_connect'
+      ? modeFromSetting(settings.quickConnectMode)
+      : sessionMeta.fileTransferMode || 'NONE';
+    return { mode, maxBytes: settings.maxBytes, chunkBytes: settings.chunkBytes };
+  } catch (err) {
+    logger.warn('terminalService: file transfer settings unavailable; Files panel off for this session', {
+      orgId,
+      error: err.message,
+    });
+    return { mode: 'NONE', maxBytes: null, chunkBytes: null };
+  }
 }
 
 /**
@@ -1056,6 +1093,7 @@ async function handleConnection(ws, req) {
         targetPort: connectOpts.port,
         targetUser: connectOpts.username,
         accessRequestExpiresAt: accessRequest.expiresAt,
+        fileTransferMode: modeForAccessRequest(accessRequest),
       },
       rows,
       cols,
@@ -1114,6 +1152,7 @@ async function handleConnection(ws, req) {
       targetPort: credentials.port,
       targetUser: credentials.username,
       accessRequestExpiresAt: accessRequest.expiresAt,
+      fileTransferMode: modeForAccessRequest(accessRequest),
     },
     rows,
     cols,

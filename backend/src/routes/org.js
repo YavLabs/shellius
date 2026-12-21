@@ -83,4 +83,40 @@ router.put(
   })
 );
 
+// Joi schema for PUT /api/org/file-transfer-settings — any subset of the
+// settings object (docs/plans/2.2.0-file-transfer-contract.md section 1).
+// chunkBytes outside 1-90 MiB is clamped by the service rather than refused,
+// so a client that rounds differently still gets a usable value.
+const updateFileTransferSettingsSchema = Joi.object({
+  enabled: Joi.boolean(),
+  maxBytes: Joi.number().integer().min(1),
+  chunkBytes: Joi.number().integer().min(1),
+  defaultMode: Joi.string().valid(...orgService.FILE_TRANSFER_SETTING_MODES),
+  quickConnectMode: Joi.string().valid(...orgService.FILE_TRANSFER_SETTING_MODES),
+  zipMaxFiles: Joi.number().integer().min(1).max(10_000_000),
+}).min(1);
+
+// GET /api/org/file-transfer-settings — any authenticated user: the Files
+// panel and the request form need the limits and modes, none of it is secret.
+router.get(
+  '/file-transfer-settings',
+  asyncHandler(async (req, res) => {
+    const settings = await orgService.getFileTransferSettings(req.orgId);
+    res.json({ success: true, data: settings });
+  })
+);
+
+// PUT /api/org/file-transfer-settings — same permission as access-settings:
+// both decide what an approved session is allowed to do.
+router.put(
+  '/file-transfer-settings',
+  requirePermission('org.access_settings'),
+  audit('org.file_transfer_settings.update', 'Organization'),
+  validate(updateFileTransferSettingsSchema),
+  asyncHandler(async (req, res) => {
+    const settings = await orgService.updateFileTransferSettings(req.orgId, req.body);
+    res.json({ success: true, data: settings });
+  })
+);
+
 export default router;

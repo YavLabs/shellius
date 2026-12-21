@@ -47,6 +47,45 @@ const TERMINATED_REASONS = new Set(['terminated', 'error']);
 
 const sessions = new Map(); // sessionId -> hub record
 
+// Called at the start of end(), while the ssh2 client is still open, so a
+// feature that hangs extra channels off the connection (sftpService: the
+// SFTP channel, in-flight uploads' part files) can clean up over it first.
+// Registered by the feature module rather than imported here, so the hub
+// does not depend on what is built on top of it.
+const endHooks = new Set();
+const END_HOOK_TIMEOUT_MS = 5000;
+
+/**
+ * Register `fn(rec, reason)` to run when any session ends. Best effort: a
+ * hook that throws or takes longer than END_HOOK_TIMEOUT_MS never delays or
+ * blocks ending the session.
+ * @returns {() => void} unregister
+ */
+export function onEnd(fn) {
+  endHooks.add(fn);
+  return () => endHooks.delete(fn);
+}
+
+async function runEndHooks(rec, reason) {
+  if (endHooks.size === 0) return;
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(resolve, END_HOOK_TIMEOUT_MS);
+    timer.unref?.();
+  });
+  const all = Promise.all(
+    [...endHooks].map(async (fn) => {
+      try {
+        await fn(rec, reason);
+      } catch (err) {
+        logger.warn('terminalHub: end hook failed', { sessionId: rec.id, error: err.message });
+      }
+    })
+  );
+  await Promise.race([all, timeout]);
+  clearTimeout(timer);
+}
+
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
@@ -61,7 +100,7 @@ export class HubError extends Error {
   }
 }
 
-function requireOwned(sessionId, userId, orgId) {
+export function requireOwned(sessionId, userId, orgId) {
   const rec = sessions.get(sessionId);
   if (!rec || rec.ended) throw new HubError('SESSION_NOT_FOUND', 4404, 'Session not found');
   if (rec.userId !== userId || rec.orgId !== orgId) {
@@ -210,6 +249,10 @@ function toPublicShape(rec) {
     detachedAt: rec.detachedAt,
     endsAt,
     canDuplicate: !!rec.connectSpec,
+    // Files panel mode + limits captured when the session was opened. The
+    // REST list overlays the org's live settings (kill switch, current
+    // limits) — see sftpService.decorateSessions.
+    fileTransfer: { mode: rec.fileTransfer.mode, maxBytes: rec.fileTransfer.maxBytes, chunkBytes: rec.fileTransfer.chunkBytes },
   };
 }
 
@@ -230,6 +273,8 @@ function toPublicShape(rec) {
  * @param {object} params.meta                - { targetHost, targetPort, targetUser, authMethod, serverId, accessRequestId, server, label }
  * @param {object|null} [params.connectSpec]   - { type:'quick_connect', host, port, username, auth, expectedHostKey } | { type:'access_request', requestId, principal }
  * @param {Date|null} [params.accessRequestExpiresAt]
+ * @param {{mode:'NONE'|'DOWNLOAD'|'FULL', maxBytes?:number, chunkBytes?:number}} [params.fileTransfer]
+ *   - effective Files-panel mode (fileTransferRules) and the org limits at open time
  * @returns {object} public shape
  */
 export function create({
@@ -244,6 +289,7 @@ export function create({
   meta,
   connectSpec,
   accessRequestExpiresAt,
+  fileTransfer,
 }) {
   const rec = {
     id,
@@ -259,6 +305,13 @@ export function create({
     meta: { ...meta },
     connectSpec: encodeConnectSpec(connectSpec),
     accessRequestExpiresAt: accessRequestExpiresAt || null,
+    // Absent → NONE: a caller that never thought about file transfer must
+    // not get a Files panel by accident.
+    fileTransfer: {
+      mode: ['NONE', 'DOWNLOAD', 'FULL'].includes(fileTransfer?.mode) ? fileTransfer.mode : 'NONE',
+      maxBytes: fileTransfer?.maxBytes ?? null,
+      chunkBytes: fileTransfer?.chunkBytes ?? null,
+    },
     ended: false,
     detachedAt: null,
     detachTimer: null,
@@ -423,6 +476,9 @@ export async function end(sessionId, reason, extraMetadata = {}) {
     }
   }
   rec.sockets.clear();
+
+  // Before the client goes away: hooks may still need the SSH connection.
+  await runEndHooks(rec, reason);
 
   try {
     rec.stream?.close?.();
@@ -652,8 +708,21 @@ export async function endAll(reason) {
   );
 }
 
+/**
+ * Write an asciinema marker event into the live recording, if one is open
+ * (file transfers show up as chapters in replay). No-op otherwise.
+ */
+export function recordMarker(sessionId, label) {
+  const rec = sessions.get(sessionId);
+  if (!rec || rec.ended || !rec.recordingWriter?.marker) return;
+  rec.recordingWriter.marker(label);
+}
+
 export default {
   HubError,
+  onEnd,
+  requireOwned,
+  recordMarker,
   create,
   addSocket,
   attach,

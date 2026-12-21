@@ -414,7 +414,9 @@ export async function evaluate({ orgId, userId, serverId, requestedPrincipal, po
  * @param {string} params.orgId
  * @param {string} params.userId
  * @param {string[]} params.serverIds
- * @returns {Promise<Record<string, {allowed:boolean, requiresApproval:boolean, isProduction:boolean, reason:string, policyId:string|null}>>}
+ * @returns {Promise<Record<string, {allowed:boolean, requiresApproval:boolean, isProduction:boolean, reason:string, policyId:string|null, fileTransfer:string|null}>>}
+ *   `fileTransfer` is the matched ALLOW policy's FileTransferPolicy, 'DISABLED'
+ *   under a DENY, and null when no policy decided it (org default applies).
  */
 export async function evaluateBulk({ orgId, userId, serverIds }) {
   if (!orgId) throw new ApiError(400, 'orgId is required');
@@ -457,6 +459,7 @@ export async function evaluateBulk({ orgId, userId, serverIds }) {
         isProduction: isProd,
         reason: `Denied by policy ${deny.name}`,
         policyId: deny.id,
+        fileTransfer: 'DISABLED',
       };
       continue;
     }
@@ -468,6 +471,8 @@ export async function evaluateBulk({ orgId, userId, serverIds }) {
         isProduction: isProd,
         reason: isProd ? 'policy bypass (prod)' : 'policy bypass',
         policyId: null,
+        // No policy matched on purpose: the caller applies the org default.
+        fileTransfer: null,
       };
       continue;
     }
@@ -481,6 +486,7 @@ export async function evaluateBulk({ orgId, userId, serverIds }) {
         isProduction: isProd,
         reason: 'No matching policy',
         policyId: null,
+        fileTransfer: null,
       };
       continue;
     }
@@ -493,6 +499,7 @@ export async function evaluateBulk({ orgId, userId, serverIds }) {
       isProduction: isProd,
       reason: `Allowed by policy ${best.name}`,
       policyId: best.id,
+      fileTransfer: best.fileTransfer,
     };
   }
 
@@ -781,6 +788,7 @@ export async function create(orgId, data, scope = UNSCOPED) {
     osProvisioning = {},
     allowKeyDownload = false,
     isBreakGlass = false,
+    fileTransfer,
     approverGroupId = null,
     approverRoles = [],
     approverUserIds = [],
@@ -824,6 +832,8 @@ export async function create(orgId, data, scope = UNSCOPED) {
         osProvisioning,
         allowKeyDownload,
         isBreakGlass,
+        // Omitted → the column default (DOWNLOAD_ONLY).
+        ...(fileTransfer ? { fileTransfer } : {}),
         approverGroupId: approverGroupId || null,
         approverRoles,
         approverUserIds,
@@ -884,6 +894,7 @@ export async function update(orgId, id, data, scope = UNSCOPED) {
     osProvisioning,
     allowKeyDownload,
     isBreakGlass,
+    fileTransfer,
     approverGroupId,
     approverRoles,
     approverUserIds,
@@ -915,6 +926,7 @@ export async function update(orgId, id, data, scope = UNSCOPED) {
   if (osProvisioning !== undefined) updateData.osProvisioning = osProvisioning;
   if (allowKeyDownload !== undefined) updateData.allowKeyDownload = allowKeyDownload;
   if (isBreakGlass !== undefined) updateData.isBreakGlass = isBreakGlass;
+  if (fileTransfer !== undefined) updateData.fileTransfer = fileTransfer;
   if (approverGroupId !== undefined) updateData.approverGroupId = approverGroupId || null;
   if (approverRoles !== undefined) updateData.approverRoles = approverRoles;
   if (approverUserIds !== undefined) updateData.approverUserIds = approverUserIds;
