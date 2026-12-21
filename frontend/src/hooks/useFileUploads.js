@@ -16,6 +16,7 @@ import { joinPath } from '@/lib/fileTransfer';
  */
 let seq = 0;
 const nextId = () => `up_${Date.now().toString(36)}_${(seq += 1)}`;
+export const nextGroupId = () => `grp_${Date.now().toString(36)}_${(seq += 1)}`;
 
 export const ACTIVE_STATES = new Set(['starting', 'uploading', 'completing']);
 export const FINISHED_STATES = new Set(['done', 'cancelled']);
@@ -104,6 +105,34 @@ export default function useFileUploads({ maxActive = 2, createUploader = createC
     ]);
   }, []);
 
+  /**
+   * Queue uploads with explicit target paths (folder uploads, conflict
+   * answers). `group` = { groupId, groupName, groupDir } makes the tray show
+   * them as one folder item with aggregate progress.
+   *   uploads [{ file, path, dir, name, overwrite? }]
+   */
+  const addMany = useCallback((sessionId, uploads, group = null) => {
+    const list = Array.from(uploads || []);
+    if (list.length === 0) return [];
+    const created = list.map((u) => ({
+      id: nextId(),
+      sessionId,
+      dir: u.dir,
+      name: u.name || u.file.name,
+      path: u.path,
+      relPath: u.relPath || null,
+      size: u.file.size,
+      file: u.file,
+      overwrite: !!u.overwrite,
+      state: 'queued',
+      progress: null,
+      error: null,
+      ...(group ? { groupId: group.groupId, groupName: group.groupName, groupDir: group.groupDir } : {}),
+    }));
+    setItems((prev) => [...prev, ...created]);
+    return created.map((c) => c.id);
+  }, []);
+
   const pause = useCallback((id) => uploaders.current.get(id)?.pause(), []);
   const resume = useCallback((id) => uploaders.current.get(id)?.resume(), []);
 
@@ -127,6 +156,18 @@ export default function useFileUploads({ maxActive = 2, createUploader = createC
   const overwrite = useCallback((id) => {
     uploaders.current.delete(id);
     patch(id, { overwrite: true, state: 'queued', error: null, progress: null });
+  }, [patch]);
+
+  /** 409 ALREADY_EXISTS → user chose "Skip": nothing is sent, the row says so. */
+  const skip = useCallback((id) => {
+    uploaders.current.delete(id);
+    patch(id, { state: 'cancelled', skipped: true, error: null });
+  }, [patch]);
+
+  /** 409 ALREADY_EXISTS → user chose "Keep both": upload under a new name. */
+  const rename = useCallback((id, { path, name }) => {
+    uploaders.current.delete(id);
+    patch(id, { path, name, overwrite: false, state: 'queued', error: null, progress: null });
   }, [patch]);
 
   const dismiss = useCallback((id) => {
@@ -158,5 +199,5 @@ export default function useFileUploads({ maxActive = 2, createUploader = createC
     );
   }, []);
 
-  return { items, add, pause, resume, retry, cancel, overwrite, dismiss, clearFinished, stopSession };
+  return { items, add, addMany, pause, resume, retry, cancel, overwrite, skip, rename, dismiss, clearFinished, stopSession };
 }
