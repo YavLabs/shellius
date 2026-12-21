@@ -44,6 +44,26 @@ your machine.
 When the session ends (you close it, the request expires, or it is revoked),
 running transfers stop and the panel closes.
 
+### Limits and safety (Files panel and Files page)
+
+- Opening the same server again on the Files page with the same access
+  request and Unix user reuses the session that is already open. You can have
+  at most 10 servers open on the Files page, and 2 sessions per access request
+  ("Too many servers are open in Files").
+- At most 3 transfers run at once per session and 6 across all your sessions.
+  A download or zip that receives nothing for 5 minutes (a stalled client) is
+  closed, so it can't keep the session open forever.
+- Deleting a folder with everything in it stops if a folder inside is moved
+  or replaced by a link while the delete runs (nothing outside the folder is
+  touched), and is refused up front if a folder inside can be changed by
+  other users of the server (group- or world-writable and owned by someone
+  else). Deleting several folders at once counts all their files against one
+  limit; over it, nothing is deleted.
+- Files are not dragged out of the browser to the desktop; use **Download**.
+- A change to your role or customer access ends your open sessions.
+- Signing out removes the Files page's list of recent locations from the
+  browser.
+
 ### Large files and Cloudflare
 
 Cloudflare limits a single request body to 100 MB. Uploads are therefore sent
@@ -123,6 +143,15 @@ all, as which Unix user, and for how long. If a server must not be written to,
 use a read-only principal, or a policy that turns off key download (which also
 blocks native sftp/scp) together with `DISABLED` or `DOWNLOAD_ONLY`.
 
+**Files-only access is the exception.** A files-only request (no shell)
+whose mode is download-only or none never gets a downloadable key or CLI
+credentials: a key can do everything SFTP allows, uploads and deletes
+included, so Shellius refuses it with "Use the Files page in Shellius — this
+access is download-only" (`FILES_ONLY_READ_ONLY`) and the files stay on the
+Files page, where the mode is enforced. Files-only access that allows upload
+(`FULL`) can still download a key, as can ordinary shell access (subject to
+the policy's **Allow SSH key download**).
+
 ## Shellius CLI
 
 ```bash
@@ -169,7 +198,10 @@ The CLI connects from your machine, so for a private-IP server you need to be
 on its network (for example over VPN). If key download is disabled for the
 server by policy, or the server connects with a stored Keystore identity, the
 CLI refuses and prints the link to the web terminal, where the Files panel
-works.
+works. For files-only access that is download-only it prints the API's
+sentence ("Use the Files page in Shellius — this access is download-only") and
+the link to the Files page. An RDP approval can't be used for sftp/scp
+(`WRONG_PROTOCOL`): request SSH access.
 
 ## Your own tools (downloaded credentials)
 
