@@ -74,6 +74,12 @@ type AccessRequest struct {
 	Protocol           string     `json:"protocol"`
 	ExpiresAt          *time.Time `json:"expiresAt,omitempty"`
 	CreatedAt          time.Time  `json:"createdAt"`
+	// FileUploadRequested records that the requester ticked "I need to
+	// upload files" (2.2.0+; false on older backends).
+	FileUploadRequested bool `json:"fileUploadRequested"`
+	// FileTransferMode is the effective Files-panel mode set at approval:
+	// NONE | DOWNLOAD | FULL. Empty while PENDING and on older backends.
+	FileTransferMode string `json:"fileTransferMode"`
 	// Server is inlined when the backend supports it.
 	Server *AccessRequestServer `json:"server,omitempty"`
 }
@@ -133,6 +139,24 @@ type AccessIntent struct {
 	JitEnabled          bool     `json:"jitEnabled"`
 	Protocol            string   `json:"protocol"`
 	ActiveAccessRequest *AccessRequest `json:"activeAccessRequest,omitempty"`
+	// FileTransfer is the matched policy's file-transfer setting (2.2.0+):
+	// DISABLED | DOWNLOAD_ONLY | UPLOAD_ON_REQUEST | FULL. Empty on older
+	// backends. The request form offers "upload files" for the last two.
+	FileTransfer string `json:"fileTransfer"`
+}
+
+// File-transfer policy values carried on AccessIntent.FileTransfer.
+const (
+	FileTransferDisabled        = "DISABLED"
+	FileTransferDownloadOnly    = "DOWNLOAD_ONLY"
+	FileTransferUploadOnRequest = "UPLOAD_ON_REQUEST"
+	FileTransferFull            = "FULL"
+)
+
+// OffersUpload reports whether the request form should offer "upload files"
+// for this intent (UPLOAD_ON_REQUEST or FULL).
+func (i AccessIntent) OffersUpload() bool {
+	return i.FileTransfer == FileTransferUploadOnRequest || i.FileTransfer == FileTransferFull
 }
 
 // Client is the Shellius API HTTP client.
@@ -565,15 +589,45 @@ func (c *Client) ListMyAccessRequests() ([]AccessRequest, error) {
 
 // SubmitAccessRequest creates a new access request.
 func (c *Client) SubmitAccessRequest(serverID, reason string, durationSec int, principal, protocol string) (AccessRequest, error) {
+	return c.SubmitAccessRequestWithOptions(SubmitRequest{
+		ServerID:    serverID,
+		Reason:      reason,
+		DurationSec: durationSec,
+		Principal:   principal,
+		Protocol:    protocol,
+	})
+}
+
+// SubmitRequest is the body of POST /api/access-requests.
+type SubmitRequest struct {
+	ServerID    string
+	Reason      string
+	DurationSec int
+	Principal   string
+	Protocol    string // SSH (default) | RDP
+	// FileUploadRequested asks for upload in the web Files panel (2.2.0+).
+	FileUploadRequested bool
+}
+
+// SubmitAccessRequestWithOptions creates a new access request.
+//
+// fileUploadRequested is only sent when true, so the body a pre-2.2.0 backend
+// sees is byte-for-byte what it always got (that route's Joi schema strips
+// unknown keys, so sending it would be harmless, just pointless).
+func (c *Client) SubmitAccessRequestWithOptions(r SubmitRequest) (AccessRequest, error) {
+	protocol := r.Protocol
 	if protocol == "" {
 		protocol = "SSH"
 	}
 	body := map[string]interface{}{
-		"serverId":           serverID,
-		"reason":             reason,
-		"requestedDuration":  durationSec,
-		"requestedPrincipal": principal,
+		"serverId":           r.ServerID,
+		"reason":             r.Reason,
+		"requestedDuration":  r.DurationSec,
+		"requestedPrincipal": r.Principal,
 		"protocol":           protocol,
+	}
+	if r.FileUploadRequested {
+		body["fileUploadRequested"] = true
 	}
 	var data struct {
 		AccessRequest AccessRequest `json:"accessRequest"`

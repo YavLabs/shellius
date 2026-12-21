@@ -10,6 +10,7 @@ The CLI is a **requester-only** client. It can:
 - show the request's status by polling;
 - list your own requests and your approved access;
 - connect over SSH with an ephemeral key and certificate. When a key download isn't possible, it opens the web terminal in a browser instead;
+- copy files with `shellius sftp <host>` / `shellius scp <src> <dst>` (2.2.0), or `f` in the host list for sftp, using the same ephemeral key and certificate; `--upload` asks for upload in the web Files panel on a new request;
 - show a local session list: processes started on this machine.
 
 Permissions: since 1.2.0 the CLI stores your permission list at sign-in and uses it for one thing, the production "needs approval" label.
@@ -34,6 +35,7 @@ The CLI should offer an action only when your role has the permission, just as t
 | **Native terminal** | Terminal workspace: tabs, reattach, reconnect, recovery | ssh with an ephemeral certificate only | `access.request` | **Yes.** A WebSocket client for `/api/terminal/ssh`, the same hub as the web UI. It unlocks identity-auth servers, Quick Connect, reattaching web sessions, and servers where the policy blocks key download. |
 | **Quick Connect** | Ad-hoc host with password or key, optionally a stored identity | — | `quick_connect.use`, `quick_connect.use_stored_identity` | **Yes** (needs the native terminal). |
 | Recent connections | Dashboard widget and `/connections` | Local list only | — | **Yes**, cheap: `/api/terminal/recent-servers` plus Quick Connect history. |
+| File transfer | Files panel in the web terminal (browse, upload, download, zip) | `shellius sftp` / `shellius scp` and `f` in the host list (2.2.0), native OpenSSH with an ephemeral key. Not for key-download-blocked or Keystore servers | `access.request` | Done for native tools. A Files-panel equivalent for key-download-blocked servers would need the native terminal (phase 2). |
 | **Approvals** | Pending reviews: approve or deny with a duration, view details | — | Being in the request's approver set | **Yes.** On-call approvers live in the terminal. `/review` list plus approve/deny, capped at the policy maximum. |
 | Cancel my pending request | — (the API doesn't support it) | — | own request | **Yes.** Needs a small new API endpoint (also useful in the web UI). |
 | End my access early | Revoke (approvers and admins only) | — | own request | **Yes.** Needs a self-revoke API endpoint. |
