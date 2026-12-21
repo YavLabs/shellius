@@ -1,0 +1,90 @@
+/**
+ * fileTransferRules.js
+ *
+ * Who may do what in the web terminal's Files panel — the effective-mode
+ * rules of docs/plans/2.2.0-file-transfer-contract.md section 2, in one place
+ * so submit(), review(), break-glass and the hub all agree.
+ *
+ *   AccessPolicy.fileTransfer (FileTransferPolicy) — what a policy allows:
+ *     DISABLED | DOWNLOAD_ONLY | UPLOAD_ON_REQUEST | FULL
+ *   AccessRequest.fileTransferMode (FileTransferMode) — what one approved
+ *   request actually got, fixed at approval time:
+ *     NONE | DOWNLOAD | FULL
+ *
+ * The org kill switch (settings.fileTransfer.enabled) is NOT folded in here:
+ * it is checked on every file call by sftpService, so flipping it off stops
+ * transfers on sessions that are already open.
+ */
+
+import prisma from '../config/db.js';
+import { getFileTransferSettings } from './orgService.js';
+
+export const FILE_TRANSFER_POLICIES = ['DISABLED', 'DOWNLOAD_ONLY', 'UPLOAD_ON_REQUEST', 'FULL'];
+export const FILE_TRANSFER_MODES = ['NONE', 'DOWNLOAD', 'FULL'];
+
+/**
+ * Effective mode for one approval.
+ *
+ * @param {string} policyMode - FileTransferPolicy of the matched policy (or the org default)
+ * @param {object} opts
+ * @param {boolean} [opts.uploadRequested] - the request ticked "I need to upload files"
+ * @param {boolean} [opts.reviewed]        - approved by a person (review()), not auto-approved
+ * @param {boolean} [opts.allowUpload]     - reviewer's choice; only `false` narrows
+ * @returns {'NONE'|'DOWNLOAD'|'FULL'}
+ */
+export function effectiveMode(policyMode, { uploadRequested = false, reviewed = false, allowUpload } = {}) {
+  switch (policyMode) {
+    case 'DISABLED':
+      return 'NONE';
+    case 'FULL':
+      return 'FULL';
+    case 'UPLOAD_ON_REQUEST':
+      if (!uploadRequested) return 'DOWNLOAD';
+      if (reviewed && allowUpload === false) return 'DOWNLOAD';
+      return 'FULL';
+    case 'DOWNLOAD_ONLY':
+    default:
+      // Unknown values fail closed to the 2.2.0 default rather than to FULL.
+      return 'DOWNLOAD';
+  }
+}
+
+/**
+ * The FileTransferPolicy that governs a request: the matched policy's, or the
+ * org's `defaultMode` when nothing matched (the access.bypass_policies path).
+ *
+ * @param {string} orgId
+ * @param {object|string|null} policyOrId - an AccessPolicy row (with fileTransfer), its id, or null
+ * @returns {Promise<string>} FileTransferPolicy
+ */
+export async function policyFileTransfer(orgId, policyOrId) {
+  if (policyOrId && typeof policyOrId === 'object' && policyOrId.fileTransfer) {
+    return policyOrId.fileTransfer;
+  }
+  if (typeof policyOrId === 'string') {
+    const policy = await prisma.accessPolicy.findFirst({
+      where: { id: policyOrId, orgId },
+      select: { fileTransfer: true },
+    });
+    if (policy?.fileTransfer) return policy.fileTransfer;
+  }
+  const settings = await getFileTransferSettings(orgId);
+  return settings.defaultMode;
+}
+
+/**
+ * Hub mode for a session opened on an access request. Null means the request
+ * was approved before 2.2.0 — those keep download-only, matching the
+ * migration's backfill.
+ */
+export function modeForAccessRequest(accessRequest) {
+  const m = accessRequest?.fileTransferMode;
+  return FILE_TRANSFER_MODES.includes(m) ? m : 'DOWNLOAD';
+}
+
+/** Org setting (DISABLED | DOWNLOAD_ONLY | FULL) → hub mode, for Quick Connect. */
+export function modeFromSetting(settingMode) {
+  return effectiveMode(settingMode, { uploadRequested: false });
+}
+
+export default { effectiveMode, policyFileTransfer, modeForAccessRequest, modeFromSetting, FILE_TRANSFER_POLICIES, FILE_TRANSFER_MODES };

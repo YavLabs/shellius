@@ -80,6 +80,9 @@ const submitSchema = Joi.object({
     .messages({
       'any.only': 'protocol must be one of: SSH, RDP',
     }),
+  // "I need to upload files" (2.2.0) — only widens the Files panel when the
+  // matched policy is UPLOAD_ON_REQUEST; see services/fileTransferRules.js.
+  fileUploadRequested: Joi.boolean().default(false),
 });
 
 const listQuerySchema = Joi.object({
@@ -114,6 +117,13 @@ const reviewSchema = Joi.object({
     then: Joi.string().min(5).required(),
     otherwise: Joi.string().min(5),
   }),
+  // false = "Approve without upload". Ignored unless upload was requested
+  // under an UPLOAD_ON_REQUEST policy.
+  allowUpload: Joi.when('decision', {
+    is: 'approve',
+    then: Joi.boolean(),
+    otherwise: Joi.any().strip(),
+  }),
 });
 
 const revokeSchema = Joi.object({
@@ -143,6 +153,7 @@ router.post(
       requestedDuration: req.body.requestedDuration,
       requestedPrincipal: req.body.requestedPrincipal,
       protocol: req.body.protocol,
+      fileUploadRequested: req.body.fileUploadRequested,
       callerRole: req.user.role,
       callerPermissions: req.user.permissions,
       scope: req.scope,
@@ -371,6 +382,7 @@ router.patch(
       decision: req.body.decision,
       approvedDuration: req.body.approvedDuration,
       deniedReason: req.body.deniedReason,
+      allowUpload: req.body.allowUpload,
     });
     res.json({ success: true, data: { accessRequest } });
   })

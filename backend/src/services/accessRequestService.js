@@ -22,7 +22,8 @@ import redis from '../config/redis.js';
 import { encrypt, decrypt } from '../utils/crypto.js';
 import { renderTemplate } from '../email/index.js';
 import { TIERS } from '../config/permissions.js';
-import { canBypassProdApproval, isProdBypassEnabled } from './orgService.js';
+import { canBypassProdApproval, isProdBypassEnabled, getFileTransferSettings } from './orgService.js';
+import { effectiveMode, policyFileTransfer } from './fileTransferRules.js';
 import { usersWithPermission } from './roleService.js';
 import { UNSCOPED, isUnscoped, assertServerInScope, serverScopeWhere, relationScopeWhere } from '../lib/scope.js';
 import { endOfDayInclusive } from '../utils/dateRange.js';
@@ -228,6 +229,8 @@ const REQUEST_INCLUDE = {
  * @param {number} params.requestedDuration  - seconds
  * @param {string} params.requestedPrincipal
  * @param {'SSH'|'RDP'} [params.protocol='SSH']
+ * @param {boolean} [params.fileUploadRequested=false] - "I need to upload files";
+ *   only widens the Files panel when the matched policy is UPLOAD_ON_REQUEST
  * @returns {Promise<object>}
  */
 export async function submit({
@@ -238,6 +241,7 @@ export async function submit({
   requestedDuration,
   requestedPrincipal,
   protocol = 'SSH',
+  fileUploadRequested = false,
   callerRole,
   callerPermissions,
   scope = UNSCOPED,
@@ -378,6 +382,7 @@ export async function submit({
         requestedDuration,
         requestedPrincipal,
         protocol,
+        fileUploadRequested: !!fileUploadRequested,
         status: 'PENDING',
         reviewerId: approvers[0].id,
         approvers: { create: approvers.map((a) => ({ userId: a.id })) },
@@ -397,6 +402,7 @@ export async function submit({
       status: 'PENDING',
       approverCount: approvers.length,
       approverPolicyId: approverPolicy?.id || null,
+      fileUploadRequested: !!fileUploadRequested,
     });
 
     // Notify every eligible approver (in-app + chat) and email a one-click
@@ -463,6 +469,14 @@ export async function submit({
 
   const expiresAt = new Date(now.getTime() + effectiveDuration * 1000);
 
+  // Auto-approved: upload is granted as asked when the policy offers it on
+  // request (decision 2 in docs/plans/2.2.0-file-transfer.md). No matched
+  // policy (access.bypass_policies) falls back to the org default.
+  const fileTransferMode = effectiveMode(await policyFileTransfer(orgId, policyResult.policyId || null), {
+    uploadRequested: !!fileUploadRequested,
+    reviewed: false,
+  });
+
   requestData = {
     orgId,
     requesterId,
@@ -476,6 +490,8 @@ export async function submit({
     approvedDuration: effectiveDuration,
     approvedAt: now,
     expiresAt,
+    fileUploadRequested: !!fileUploadRequested,
+    fileTransferMode,
   };
 
   const accessRequest = await prisma.accessRequest.create({
@@ -508,6 +524,8 @@ export async function submit({
       policyId: policyResult.policyId,
       requesterRole: callerRole,
       reason,
+      fileUploadRequested: !!fileUploadRequested,
+      fileTransferMode,
     });
 
     logger.info('accessRequestService.submit: prod approval bypassed by role', {
@@ -571,6 +589,8 @@ export async function submit({
       protocol,
       effectiveDuration,
       policyId: policyResult.policyId,
+      fileUploadRequested: !!fileUploadRequested,
+      fileTransferMode,
     });
 
     logger.info('accessRequestService.submit: request auto-approved', {
@@ -606,8 +626,12 @@ export async function submit({
  *   platform. Recorded on the audit entry, because "was this production
  *   approval made by someone logged in, or by whoever held a link?" is a
  *   question the audit log could not previously answer.
+ * @param {boolean} [params.allowUpload] - `false` approves an upload-requested
+ *   request without upload ("Approve without upload"). Ignored unless the
+ *   policy is UPLOAD_ON_REQUEST and upload was requested; omitted (email
+ *   link, chat button) approves with upload as requested.
  */
-export async function review({ requestId, reviewerId, decision, approvedDuration, deniedReason, via = 'session' }) {
+export async function review({ requestId, reviewerId, decision, approvedDuration, deniedReason, allowUpload, via = 'session' }) {
   if (!requestId) throw new ApiError(400, 'requestId is required');
   if (!reviewerId) throw new ApiError(400, 'reviewerId is required');
   if (!decision || !['approve', 'deny'].includes(decision)) {
@@ -663,6 +687,11 @@ export async function review({ requestId, reviewerId, decision, approvedDuration
       duration = policy.maxSessionDuration;
     }
     const expiresAt = new Date(now.getTime() + duration * 1000);
+    const fileTransferMode = effectiveMode(await policyFileTransfer(accessRequest.orgId, policy), {
+      uploadRequested: accessRequest.fileUploadRequested,
+      reviewed: true,
+      allowUpload,
+    });
 
     // Conditional update, not a plain one. The PENDING check above is a
     // separate round trip, so two decisions arriving together both passed it
@@ -681,6 +710,7 @@ export async function review({ requestId, reviewerId, decision, approvedDuration
         approvedDuration: duration,
         approvedAt: now,
         expiresAt,
+        fileTransferMode,
       },
     });
     if (claimed.count === 0) {
@@ -695,7 +725,14 @@ export async function review({ requestId, reviewerId, decision, approvedDuration
       reviewerId,
       'access_request.approved',
       requestId,
-      { duration, expiresAt, via, environment: accessRequest.server?.environment ?? null }
+      {
+        duration,
+        expiresAt,
+        via,
+        environment: accessRequest.server?.environment ?? null,
+        fileUploadRequested: accessRequest.fileUploadRequested,
+        fileTransferMode,
+      }
     );
 
     try {
@@ -1806,7 +1843,7 @@ export async function getAccessIntent({ orgId, userId, permissions, serverId, sc
   if (!user) throw new ApiError(404, 'User not found');
 
   // Active (APPROVED, unexpired) + pending lookups, in parallel.
-  const [activeAr, pendingAr, jitPolicy] = await Promise.all([
+  const [activeAr, pendingAr, jitPolicy, verdicts, ftSettings] = await Promise.all([
     prisma.accessRequest.findFirst({
       where: {
         orgId,
@@ -1828,6 +1865,10 @@ export async function getAccessIntent({ orgId, userId, permissions, serverId, sc
       select: { id: true },
     }),
     jitManifestService.findJitPolicyForUserServer({ orgId, userId, serverId }),
+    // Same policy pick as submit() (best ALLOW, bypass → no policy), so the
+    // form's "I need to upload files" matches what approval will grant.
+    policyService.evaluateBulk({ orgId, userId, serverIds: [serverId] }),
+    getFileTransferSettings(orgId),
   ]);
 
   const legacyPrincipal = server.sshUser || 'root';
@@ -1864,7 +1905,17 @@ export async function getAccessIntent({ orgId, userId, permissions, serverId, sc
     isProduction,
     jitEnabled: !!jitPolicy,
     breakGlass: !!activeAr?.breakGlass,
+    fileTransfer: intentFileTransfer(verdicts[serverId]?.fileTransfer, ftSettings),
   };
+}
+
+/**
+ * The FileTransferPolicy an intent reports: the matched policy's, else the
+ * org default; DISABLED everywhere while the org kill switch is off.
+ */
+function intentFileTransfer(policyMode, settings) {
+  if (!settings.enabled) return 'DISABLED';
+  return policyMode || settings.defaultMode;
 }
 
 // ---------------------------------------------------------------------------
@@ -1918,6 +1969,7 @@ export async function getAccessIntentsBulk({ orgId, userId, serverIds, scope = U
       requiresApproval: false,
       isProduction: false,
       reason: null,
+      fileTransfer: 'DISABLED',
     };
   }
   if (ids.length === 0) return intents;
@@ -1935,7 +1987,7 @@ export async function getAccessIntentsBulk({ orgId, userId, serverIds, scope = U
     }
   }
 
-  const [activeArs, pendingArs, policy] = await Promise.all([
+  const [activeArs, pendingArs, policy, ftSettings] = await Promise.all([
     prisma.accessRequest.findMany({
       where: {
         orgId,
@@ -1958,6 +2010,7 @@ export async function getAccessIntentsBulk({ orgId, userId, serverIds, scope = U
       select: { id: true, serverId: true },
     }),
     policyService.evaluateBulk({ orgId, userId, serverIds: ids }),
+    getFileTransferSettings(orgId),
   ]);
 
   for (const [serverId, verdict] of Object.entries(policy)) {
@@ -1967,6 +2020,7 @@ export async function getAccessIntentsBulk({ orgId, userId, serverIds, scope = U
     entry.requiresApproval = verdict.requiresApproval;
     entry.isProduction = verdict.isProduction;
     entry.reason = verdict.reason;
+    entry.fileTransfer = intentFileTransfer(verdict.fileTransfer, ftSettings);
   }
 
   // Most-recent-first ordering above means the first hit per serverId wins,
@@ -2356,6 +2410,9 @@ export async function verifyBreakGlass({ orgId, invokerId, invokerPermissions, c
       approvedAt: now,
       expiresAt,
       breakGlass: true,
+      // Same rules as any other approval, on the break-glass policy. There is
+      // no "I need to upload files" on the break-glass form.
+      fileTransferMode: effectiveMode(await policyFileTransfer(orgId, policy), { uploadRequested: false }),
     },
     include: REQUEST_INCLUDE,
   });
