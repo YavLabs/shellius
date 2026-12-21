@@ -10,7 +10,9 @@ import {
   Loader2,
   ExternalLink,
   X,
+  FolderOpen,
 } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
 import DataTable from '@/components/shared/DataTable';
 import ServerName, { serverSearchString } from '@/components/shared/ServerName';
 import EntityLink from '@/components/EntityLink';
@@ -49,6 +51,12 @@ import useUrlFilters from '@/hooks/useUrlFilters';
 function isOwnActiveSession(session, user) {
   return session?.status === 'ACTIVE' && !!user && (session.user?.id === user.id || session.userId === user.id);
 }
+
+// Files page sessions (2.2.0): SFTP only — no shell to attach to and no
+// terminal output to replay; their record is the transfers list.
+const isFilesSession = (session) => session?.sessionType === 'SFTP';
+const isOwnActiveTerminal = (session, user) => isOwnActiveSession(session, user) && !isFilesSession(session);
+const isOwnActiveFiles = (session, user) => isOwnActiveSession(session, user) && isFilesSession(session);
 
 
 const SESSION_STATUS_META = {
@@ -279,6 +287,7 @@ function SessionDetailDrawer({ sessionId, open, onClose, currentUser, sessionCon
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [castText, setCastText] = useState(null);
+  const navigate = useNavigate();
 
   useEffect(() => {
     if (!sessionId || !open) return;
@@ -310,7 +319,19 @@ function SessionDetailDrawer({ sessionId, open, onClose, currentUser, sessionCon
           <StaleSessionBanner staleInfo={sessionConnect.staleInfo} onDismiss={sessionConnect.dismissStale} />
         </div>
       )}
-      {!loading && session && isOwnActiveSession(session, currentUser) && (
+      {!loading && session && isOwnActiveFiles(session, currentUser) && (
+        <div className="mb-4 flex items-center justify-between gap-3 rounded-md border border-emerald-500/30 bg-emerald-500/5 px-3 py-2">
+          <span className="text-xs text-emerald-700 dark:text-emerald-400">This is your active Files session.</span>
+          <button
+            type="button"
+            onClick={() => navigate('/files')}
+            className="inline-flex h-7 items-center gap-1.5 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
+          >
+            <FolderOpen className="h-3.5 w-3.5" /> Open Files
+          </button>
+        </div>
+      )}
+      {!loading && session && isOwnActiveTerminal(session, currentUser) && (
         <div className="mb-4 flex items-center justify-between gap-3 rounded-md border border-emerald-500/30 bg-emerald-500/5 px-3 py-2">
           <span className="text-xs text-emerald-700 dark:text-emerald-400">This is your active session.</span>
           <div className="flex items-center gap-2">
@@ -418,12 +439,19 @@ function SessionDetailDrawer({ sessionId, open, onClose, currentUser, sessionCon
         </dl>
       )}
       {!loading && session && <SessionTransfers transfers={session.metadata?.fileTransfers} />}
-      {!loading && session && (session.recordingKey || session.recordingPath) && !can(currentUser, 'sessions.view_recordings') && (
+      {!loading && session && isFilesSession(session) && (
+        <div className="mt-4 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+          {session.metadata?.fileTransfers?.length
+            ? 'Files sessions have no terminal, so there is nothing to replay: the transfers above are the record of this session.'
+            : 'Files sessions have no terminal, so there is nothing to replay. No file transfers happened in this session.'}
+        </div>
+      )}
+      {!loading && session && !isFilesSession(session) && (session.recordingKey || session.recordingPath) && !can(currentUser, 'sessions.view_recordings') && (
         <p className="mt-4 text-xs text-muted-foreground">
           A recording exists for this session. Watching recordings needs its own permission.
         </p>
       )}
-      {!loading && session && (session.recordingKey || session.recordingPath) && can(currentUser, 'sessions.view_recordings') && (
+      {!loading && session && !isFilesSession(session) && (session.recordingKey || session.recordingPath) && can(currentUser, 'sessions.view_recordings') && (
         <div className="mt-4">
           <div className="mb-2 flex items-center justify-between">
             <div className="flex items-center gap-1.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">
@@ -455,7 +483,7 @@ function SessionDetailDrawer({ sessionId, open, onClose, currentUser, sessionCon
           )}
         </div>
       )}
-      {!loading && session && !session.recordingKey && !session.recordingPath && (
+      {!loading && session && !isFilesSession(session) && !session.recordingKey && !session.recordingPath && (
         <div className="mt-4 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
           {session.status === 'ACTIVE'
             ? 'Recording is in progress — available once the session ends.'
@@ -497,6 +525,7 @@ function Sessions() {
   const { user } = useAuth();
   const canTerminate = can(user, 'sessions.terminate');
   const sessionConnect = useSessionConnect();
+  const navigate = useNavigate();
 
   const [f, setF] = useUrlFilters(SESSION_FILTER_DEFAULTS);
   // ?tab=active (the Dashboard's "Active sessions" widget) opens that tab.
@@ -713,7 +742,7 @@ function Sessions() {
         <div className="flex items-center gap-2">
           <SessionTarget session={r} />
           {r.server?.environment && <EnvironmentBadge environment={r.server.environment} />}
-          {(r.recordingKey || r.recordingPath) && can(user, 'sessions.view_recordings') && (
+          {!isFilesSession(r) && (r.recordingKey || r.recordingPath) && can(user, 'sessions.view_recordings') && (
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); openDetail(r.id); }}
@@ -723,7 +752,18 @@ function Sessions() {
               <Film className="h-3.5 w-3.5" />
             </button>
           )}
-          {isOwnActiveSession(r, user) && (
+          {isOwnActiveFiles(r, user) && (
+            <button
+              type="button"
+              onClick={(e) => { e.stopPropagation(); navigate('/files'); }}
+              title="Open in Files"
+              className="inline-flex h-6 shrink-0 items-center gap-1 rounded border border-border px-1.5 text-[11px] font-medium text-foreground hover:bg-accent"
+            >
+              <FolderOpen className="h-3 w-3" />
+              Files
+            </button>
+          )}
+          {isOwnActiveTerminal(r, user) && (
             <button
               type="button"
               disabled={sessionConnect.checkingId === r.id}
@@ -833,14 +873,21 @@ function Sessions() {
           label: 'Connect',
           icon: TerminalIcon,
           primary: true,
-          hidden: (r) => !isOwnActiveSession(r, user),
+          hidden: (r) => !isOwnActiveTerminal(r, user),
           onClick: (r) => sessionConnect.connect(r),
         },
         {
           label: 'Open in new window',
           icon: ExternalLink,
-          hidden: (r) => !isOwnActiveSession(r, user),
+          hidden: (r) => !isOwnActiveTerminal(r, user),
           onClick: (r) => sessionConnect.openInNewWindow(r),
+        },
+        {
+          label: 'Open in Files',
+          icon: FolderOpen,
+          primary: true,
+          hidden: (r) => !isOwnActiveFiles(r, user),
+          onClick: () => navigate('/files'),
         },
         { label: 'View details', icon: Eye, onClick: (r) => openDetail(r.id) },
         ...(canTerminate

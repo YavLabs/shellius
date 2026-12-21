@@ -68,6 +68,15 @@ function gridColumns(el) {
   return n === -1 ? cards.length : Math.max(1, n);
 }
 
+/**
+ * Like fileErrorMessage, plus SFTP_PERMISSION_DENIED (the contract's code for
+ * an SFTP EACCES; lib/fileTransfer maps only the older PERMISSION_DENIED).
+ */
+const messageFor = (err, fallback) =>
+  fileErrorCode(err) === 'SFTP_PERMISSION_DENIED'
+    ? 'Permission denied: the server does not let this account open that path.'
+    : fileErrorMessage(err, fallback);
+
 /** Error codes that mean "this server can't do SFTP" (backend wording may vary). */
 const SFTP_UNAVAILABLE = new Set(['SFTP_UNAVAILABLE', 'SFTP_NOT_AVAILABLE', 'SFTP_SUBSYSTEM_FAILED', 'SFTP_SUBSYSTEM_UNAVAILABLE']);
 
@@ -143,14 +152,20 @@ function FilesBrowser({
         onSessionGone(err);
         return;
       }
-      onToast({ tone: 'error', text: fileErrorMessage(err, fallback) });
+      onToast({ tone: 'error', text: messageFor(err, fallback) });
     },
     [onSessionGone, onToast]
   );
 
+  // Report an ended session once per error object (the callback's identity
+  // changes with every parent render).
+  const reportedError = useRef(null);
   useEffect(() => {
     const code = fileErrorCode(error);
-    if (code === 'SESSION_NOT_FOUND' || code === 'SESSION_FORBIDDEN' || code === 'SESSION_ENDED') onSessionGone(error);
+    if (error && reportedError.current !== error && (code === 'SESSION_NOT_FOUND' || code === 'SESSION_FORBIDDEN' || code === 'SESSION_ENDED')) {
+      reportedError.current = error;
+      onSessionGone(error);
+    }
   }, [error, onSessionGone]);
 
   const refresh = useCallback(() => load(path, { quiet: true }), [load, path]);
@@ -712,7 +727,7 @@ function FilesBrowser({
 
         {listing && error && (
           <div role="alert" className="flex shrink-0 items-start gap-2 border-b border-border bg-destructive/5 px-3 py-2 text-xs text-destructive">
-            <span className="min-w-0 flex-1">{fileErrorMessage(error)}</span>
+            <span className="min-w-0 flex-1">{messageFor(error)}</span>
             <button type="button" aria-label="Dismiss" onClick={() => load(path, { quiet: true })} className="shrink-0 hover:text-foreground">
               <X className="h-3 w-3" />
             </button>

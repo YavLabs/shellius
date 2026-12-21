@@ -88,7 +88,7 @@ export default function useFilesSessions({ keepAliveMs = KEEPALIVE_MS } = {}) {
   const markEnded = useCallback(async (id, reasonOrError) => {
     const session = sessionsRef.current.find((s) => s.id === id);
     if (!session) return;
-    setSessions((prev) => prev.filter((s) => s.id !== id));
+    setSessions((prev) => (prev.some((s) => s.id === id) ? prev.filter((s) => s.id !== id) : prev));
     const reason =
       typeof reasonOrError === 'string' ? normalizeEndReason(reasonOrError) : await lookUpEndReason(id, reasonOrError);
     setEnded((prev) => ({ ...prev, [id]: { reason, session } }));

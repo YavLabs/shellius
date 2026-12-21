@@ -189,14 +189,17 @@ export default function useFileUploads({ maxActive = 2, createUploader = createC
 
   /** The session ended: stop its uploads (the server drops them anyway). */
   const stopSession = useCallback((sessionId) => {
-    setItems((prev) =>
-      prev.map((it) => {
+    setItems((prev) => {
+      // No-op (same array) when nothing belongs to that session: callers may
+      // repeat this, and a fresh array would re-render every consumer.
+      if (!prev.some((it) => it.sessionId === sessionId && !FINISHED_STATES.has(it.state))) return prev;
+      return prev.map((it) => {
         if (it.sessionId !== sessionId || FINISHED_STATES.has(it.state)) return it;
         uploaders.current.get(it.id)?.cancel();
         uploaders.current.delete(it.id);
         return { ...it, state: 'cancelled', error: null };
-      })
-    );
+      });
+    });
   }, []);
 
   return { items, add, addMany, pause, resume, retry, cancel, overwrite, skip, rename, dismiss, clearFinished, stopSession };
