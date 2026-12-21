@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Zap, Terminal, Loader2, Search, Clock, Monitor } from 'lucide-react';
+import { Zap, Terminal, Loader2, Search, Clock, Monitor, FolderOpen } from 'lucide-react';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogBody } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Tooltip, TooltipTrigger, TooltipContent, TooltipProvider } from '@/components/ui/tooltip';
@@ -297,6 +297,11 @@ function NewConnectionDialog({ open, onClose }) {
                 Quick Connect...
               </button>
             )}
+
+            <p className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+              <FolderOpen className="h-3 w-3 shrink-0" aria-hidden="true" />
+              Need to copy files? Once connected, open Files in the tab bar to upload and download.
+            </p>
           </DialogBody>
         </DialogContent>
       </Dialog>

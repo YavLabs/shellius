@@ -23,7 +23,8 @@ import Modal from '@/components/shared/Modal';
 import FilteredEmptyState from '@/components/shared/FilteredEmptyState';
 import { appliedFilterCount, clearedFilterValues } from '@/lib/filters';
 import RequestForm from '@/components/access-requests/RequestForm';
-import ApprovalCard from '@/components/access-requests/ApprovalCard';
+import ApprovalCard, { UploadRequestedBadge } from '@/components/access-requests/ApprovalCard';
+import { fileTransferModeLabel } from '@/lib/fileTransfer';
 import CredentialDownload from '@/components/access-requests/CredentialDownload';
 import PageHeader from '@/components/common/PageHeader';
 import { Button } from '@/components/ui/button';
@@ -66,6 +67,19 @@ function DetailRow({ label, value }) {
       </dt>
       <dd className="col-span-2 break-all text-sm text-foreground">{value ?? '-'}</dd>
     </div>
+  );
+}
+
+// fileTransferMode is set at approval (null while pending, and on rows from
+// before 2.2.0); fileUploadRequested is what the requester asked for.
+function FileTransferValue({ request }) {
+  const label = fileTransferModeLabel(request.fileTransferMode);
+  if (!label && !request.fileUploadRequested) return null;
+  return (
+    <span className="flex flex-wrap items-center gap-2">
+      {label && <span>{label}</span>}
+      {request.fileUploadRequested && <UploadRequestedBadge />}
+    </span>
   );
 }
 
@@ -192,6 +206,12 @@ function RequestDetailModal({ requestId, open, onClose, onRefresh, currentUser }
             <DetailRow label="Requested duration" value={formatDuration(request.requestedDuration)} />
             <DetailRow label="Approved duration" value={formatDuration(request.approvedDuration)} />
             <DetailRow label="Principal" value={request.requestedPrincipal} />
+            <DetailRow
+              label="File transfer"
+              value={
+                request.fileTransferMode || request.fileUploadRequested ? <FileTransferValue request={request} /> : null
+              }
+            />
             <DetailRow label="Denied reason" value={request.deniedReason} />
             <DetailRow label="Expires at" value={formatDateTime(request.expiresAt)} />
             <DetailRow label="Created" value={formatDateTime(request.createdAt)} />
@@ -606,7 +626,12 @@ function AccessRequests() {
       searchAccessor: (r) => r.status || '',
       // Phones: quiet status next to the "⋯" menu (DataTable `mobile.corner`).
       mobile: 'hidden',
-      render: (r) => <StatusBadge status={r.status} />,
+      render: (r) => (
+        <span className="flex flex-wrap items-center gap-1.5">
+          <StatusBadge status={r.status} />
+          {r.status === 'PENDING' && r.fileUploadRequested && <UploadRequestedBadge />}
+        </span>
+      ),
     },
     {
       key: 'createdAt',

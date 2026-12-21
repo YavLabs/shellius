@@ -9,6 +9,8 @@ import { useAuth } from '@/context/AuthContext';
 import { LINUX_USER_RE, defaultPrincipal } from '@/utils/principal';
 import PrivateIPWarning from '@/components/servers/PrivateIPWarning';
 import SearchableSelect from '@/components/ui/SearchableSelect';
+import { Checkbox } from '@/components/ui/checkbox';
+import { uploadCheckboxState } from '@/lib/fileTransfer';
 
 const DURATION_UNITS = [
   { label: 'minutes', value: 'minutes', factor: 60 },
@@ -37,6 +39,10 @@ function RequestForm({ open, onClose, onSuccess, initialServerId = '' }) {
   const [durationUnit, setDurationUnit] = useState('hours');
   const [principal, setPrincipal] = useState('');
   const [protocol, setProtocol] = useState('SSH');
+  // The matched policy's FileTransferPolicy (from the intent) decides whether
+  // "I need to upload files" is offered — see uploadCheckboxState().
+  const [intentFileTransfer, setIntentFileTransfer] = useState(null);
+  const [uploadRequested, setUploadRequested] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
 
@@ -67,6 +73,8 @@ function RequestForm({ open, onClose, onSuccess, initialServerId = '' }) {
       setDurationUnit('hours');
       setPrincipal(defaultPrincipal(user));
       setProtocol('SSH');
+      setIntentFileTransfer(null);
+      setUploadRequested(false);
       setError('');
     }
   }, [open, fetchServers, user, initialServerId]);
@@ -79,9 +87,12 @@ function RequestForm({ open, onClose, onSuccess, initialServerId = '' }) {
     if (!open || !serverId) return undefined;
     let cancelled = false;
     setLoadingIntent(true);
+    setIntentFileTransfer(null);
+    setUploadRequested(false);
     getAccessIntent(serverId)
       .then((intent) => {
         if (cancelled || !intent) return;
+        setIntentFileTransfer(intent.fileTransfer ?? null);
         if (intent.preferredPrincipal) setPrincipal(intent.preferredPrincipal);
         if (intent.protocol === 'SSH' || intent.protocol === 'RDP') {
           setProtocol(intent.protocol);
@@ -103,6 +114,9 @@ function RequestForm({ open, onClose, onSuccess, initialServerId = '' }) {
   useEffect(() => {
     if (isRdp) setPrincipal(selectedServer?.rdpUsername || 'Administrator');
   }, [isRdp, serverId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // File transfer is SSH only (no RDP file transfer in 2.2.0).
+  const uploadOption = isRdp ? uploadCheckboxState(null) : uploadCheckboxState(intentFileTransfer);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -143,6 +157,9 @@ function RequestForm({ open, onClose, onSuccess, initialServerId = '' }) {
         requestedDuration,
         requestedPrincipal: trimmedPrincipal,
         protocol,
+        // Only sent when the option is on screen, so a backend that predates
+        // file transfer never sees an unknown field.
+        ...(uploadOption.visible ? { fileUploadRequested: uploadOption.locked ? true : uploadRequested } : {}),
       });
       // Pass the created row (includes id/status/server) so callers — e.g.
       // the Terminals workspace — can open a request-status tab without a
@@ -283,6 +300,26 @@ function RequestForm({ open, onClose, onSuccess, initialServerId = '' }) {
             </p>
           )}
         </div>
+
+        {uploadOption.visible && (
+          <div>
+            <label className="flex cursor-pointer items-start gap-2">
+              <Checkbox
+                className="mt-0.5"
+                checked={uploadOption.locked ? true : uploadRequested}
+                disabled={uploadOption.locked}
+                onChange={(e) => setUploadRequested(e.target.checked)}
+                aria-describedby="upload-requested-help"
+              />
+              <span className="text-sm text-foreground">I need to upload files</span>
+            </label>
+            <p id="upload-requested-help" className="mt-1 pl-6 text-[11px] text-muted-foreground">
+              {uploadOption.locked
+                ? 'Upload is allowed by policy.'
+                : 'Downloading is always allowed. Tick this to also upload files from the web terminal’s Files panel.'}
+            </p>
+          </div>
+        )}
           </>
         )}
 
