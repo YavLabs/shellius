@@ -117,6 +117,18 @@ function InstallCli() {
     : `shellius login ${publicUrl}`;
   const brewCmd = `brew install ${GITHUB_REPO.split('/')[1]}  # (planned)`;
 
+  const transferExamples = [
+    '# Interactive sftp session',
+    'shellius sftp web-01',
+    '',
+    '# Download a file / upload a folder',
+    'shellius scp web-01:/var/log/app.log .',
+    'shellius scp -r ./build web-01:/srv/app',
+    '',
+    '# No access yet? Request it without the form (upload in the Files panel too)',
+    'shellius sftp web-01 --reason "collect logs for INC-1234" --duration 30m --upload',
+  ].join('\n');
+
   const uninstallSteps = [
     {
       label: 'Find the install location',
@@ -198,6 +210,7 @@ function InstallCli() {
         <div className="space-y-2 text-sm">
           <KeyRow keys={['↑', '↓']} label="Navigate the active-access list" />
           <KeyRow keys={['↵']} label="SSH into the selected server" />
+          <KeyRow keys={['f']} label="Open sftp to the selected server (in /servers)" />
           <KeyRow keys={['/']} label="Open the slash-command palette (fuzzy search)" />
           <KeyRow keys={['?']} label="Open the help overlay" />
           <KeyRow keys={['Ctrl', '+', 'C']} label="Quit" />
@@ -216,6 +229,21 @@ function InstallCli() {
             <li>/quit</li>
           </ul>
         </div>
+      </SectionCard>
+
+      {/* File transfer */}
+      <SectionCard
+        title="Copy files"
+        description="shellius sftp and shellius scp use your approved access, fetch short-lived credentials, run OpenSSH's sftp or scp, and delete the key when they finish. Without access, they offer to request it."
+      >
+        <CodeBlock code={transferExamples} language="bash" />
+        <p className="mt-3 text-xs text-muted-foreground">
+          The server side is written <code className="rounded bg-muted px-1 font-mono">host:path</code>, using the
+          name you see in Shellius. Windows paths such as{' '}
+          <code className="rounded bg-muted px-1 font-mono">C:\Users\me\file</code> are always local. Your machine
+          must be able to reach the server (VPN for private addresses); the Files panel in the web terminal does
+          not need it. If key download is disabled for a server, use the Files panel instead.
+        </p>
       </SectionCard>
 
       {/* Manual install fallback */}
