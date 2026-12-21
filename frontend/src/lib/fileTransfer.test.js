@@ -68,11 +68,14 @@ describe('fileTransfer helpers', () => {
   });
 
   it('upload checkbox follows the intent fileTransfer', () => {
-    expect(uploadCheckboxState('DISABLED').visible).toBe(false);
-    expect(uploadCheckboxState('DOWNLOAD_ONLY').visible).toBe(false);
+    // Shown but disabled, with the reason, when the policy rules upload out.
+    for (const mode of ['DISABLED', 'DOWNLOAD_ONLY']) {
+      expect(uploadCheckboxState(mode)).toMatchObject({ visible: true, locked: true, checked: false, send: false });
+      expect(uploadCheckboxState(mode).note).toMatch(/policy/);
+    }
     expect(uploadCheckboxState(undefined).visible).toBe(false);
-    expect(uploadCheckboxState('UPLOAD_ON_REQUEST')).toEqual({ visible: true, locked: false, checked: null });
-    expect(uploadCheckboxState('FULL')).toEqual({ visible: true, locked: true, checked: true });
+    expect(uploadCheckboxState('UPLOAD_ON_REQUEST')).toMatchObject({ visible: true, locked: false, checked: null, send: true });
+    expect(uploadCheckboxState('FULL')).toMatchObject({ visible: true, locked: true, checked: true, send: true });
   });
 
   it('modes', () => {

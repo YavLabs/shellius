@@ -190,7 +190,7 @@ function RequestForm({ open, onClose, onSuccess, initialServerId = '', filesPage
         protocol,
         // Only sent when the option is on screen, so a backend that predates
         // file transfer never sees an unknown field.
-        ...(uploadOption.visible ? { fileUploadRequested: uploadOption.locked ? true : uploadRequested } : {}),
+        ...(uploadOption.send ? { fileUploadRequested: uploadOption.locked ? !!uploadOption.checked : uploadRequested } : {}),
         // Only sent when the choice is on screen (same reason as above).
         ...(showAccessType ? { accessType: filesOnlyForced ? 'FILES_ONLY' : accessType } : {}),
       });
@@ -375,20 +375,21 @@ function RequestForm({ open, onClose, onSuccess, initialServerId = '', filesPage
 
         {uploadOption.visible && (
           <div>
-            <label className="flex cursor-pointer items-start gap-2">
+            <label className={`flex items-start gap-2 ${uploadOption.locked ? 'cursor-not-allowed' : 'cursor-pointer'}`}>
               <Checkbox
                 className="mt-0.5"
-                checked={uploadOption.locked ? true : uploadRequested}
+                checked={uploadOption.locked ? !!uploadOption.checked : uploadRequested}
                 disabled={uploadOption.locked}
                 onChange={(e) => setUploadRequested(e.target.checked)}
                 aria-describedby="upload-requested-help"
               />
-              <span className="text-sm text-foreground">I need to upload files</span>
+              <span className={`text-sm ${uploadOption.locked && !uploadOption.checked ? 'text-muted-foreground' : 'text-foreground'}`}>
+                I need to upload files
+              </span>
             </label>
             <p id="upload-requested-help" className="mt-1 pl-6 text-[11px] text-muted-foreground">
-              {uploadOption.locked
-                ? 'Upload is allowed by policy.'
-                : 'Downloading is always allowed. Tick this to also upload files, from the Files page or the terminal’s Files panel.'}
+              {uploadOption.note ||
+                'Downloading is always allowed. Tick this to also upload files, from the Files page or the terminal’s Files panel.'}
             </p>
           </div>
         )}

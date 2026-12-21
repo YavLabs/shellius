@@ -55,9 +55,31 @@ export function fileTransferModeLabel(mode) {
  *   shown, ticked, locked   FULL ("Upload is allowed by policy")
  */
 export function uploadCheckboxState(policyFileTransfer) {
-  if (policyFileTransfer === 'UPLOAD_ON_REQUEST') return { visible: true, locked: false, checked: null };
-  if (policyFileTransfer === 'FULL') return { visible: true, locked: true, checked: true };
-  return { visible: false, locked: false, checked: false };
+  // `send`: whether the request carries fileUploadRequested at all (only the
+  // modes where asking for upload means something). The other known modes
+  // still show the option, disabled, with the reason — hiding it left people
+  // wondering where the upload choice had gone.
+  if (policyFileTransfer === 'UPLOAD_ON_REQUEST')
+    return { visible: true, locked: false, checked: null, send: true, note: null };
+  if (policyFileTransfer === 'FULL')
+    return { visible: true, locked: true, checked: true, send: true, note: 'Upload is allowed by policy.' };
+  if (policyFileTransfer === 'DOWNLOAD_ONLY')
+    return {
+      visible: true,
+      locked: true,
+      checked: false,
+      send: false,
+      note: 'Not available for this server: its access policy allows downloads only. An admin can set the policy’s File transfer to “Upload on request” or “Full”.',
+    };
+  if (policyFileTransfer === 'DISABLED')
+    return {
+      visible: true,
+      locked: true,
+      checked: false,
+      send: false,
+      note: 'File transfer is turned off for this server by its access policy (or for the whole organization).',
+    };
+  return { visible: false, locked: false, checked: false, send: false, note: null };
 }
 
 // ── Formatting ──────────────────────────────────────────────────────────────

@@ -44,16 +44,22 @@ beforeEach(() => {
 });
 
 describe('RequestForm upload option', () => {
-  it('hidden for DOWNLOAD_ONLY and DISABLED; nothing sent', async () => {
+  it('DOWNLOAD_ONLY: shown disabled and unticked with the reason; nothing sent', async () => {
     await renderWith('DOWNLOAD_ONLY');
-    expect(screen.queryByText('I need to upload files')).not.toBeInTheDocument();
+    const box = screen.getByRole('checkbox', { name: 'I need to upload files' });
+    expect(box).toBeDisabled();
+    expect(box).not.toBeChecked();
+    expect(screen.getByText(/allows downloads only/)).toBeInTheDocument();
     const body = await submit();
     expect(body).not.toHaveProperty('fileUploadRequested');
   });
 
-  it('hidden for DISABLED', async () => {
+  it('DISABLED: shown disabled with the reason; nothing sent', async () => {
     await renderWith('DISABLED');
-    expect(screen.queryByText('I need to upload files')).not.toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: 'I need to upload files' })).toBeDisabled();
+    expect(screen.getByText(/File transfer is turned off/)).toBeInTheDocument();
+    const body = await submit();
+    expect(body).not.toHaveProperty('fileUploadRequested');
   });
 
   it('UPLOAD_ON_REQUEST: unticked by default, sends what the user chose', async () => {
