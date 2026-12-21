@@ -181,8 +181,8 @@ describe('transfer slots per user and stalled downloads (finding 2)', () => {
       });
       expect(status).toBe(200);
       // A paused client notices nothing; the server side is what matters:
-      // the transfer is closed and its slot given back.
-      await new Promise((r) => setTimeout(r, 100));
+      // the transfer is closed and its slot given back. (No fixed sleep before
+      // this check: on a slow runner it could outlast the 300 ms stall.)
       expect(sftpService.__testing.states.get(s.id).active.size).toBe(1);
       for (let i = 0; i < 200 && sftpService.__testing.states.get(s.id)?.active.size; i += 1) {
         await new Promise((r) => setTimeout(r, 20));
@@ -190,7 +190,7 @@ describe('transfer slots per user and stalled downloads (finding 2)', () => {
       clientReq.destroy();
       expect(sftpService.__testing.states.get(s.id).active.size).toBe(0);
       let row;
-      for (let i = 0; i < 50 && !row; i += 1) {
+      for (let i = 0; i < 250 && !row; i += 1) {
         row = await prisma.auditLog.findFirst({ where: { orgId: org.id, action: 'session.file.download', resourceId: s.id } });
         if (!row) await new Promise((r) => setTimeout(r, 20));
       }

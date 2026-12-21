@@ -90,7 +90,7 @@ async function liveSessions(user, server) {
 }
 
 async function statusOf(id) {
-  for (let i = 0; i < 100; i += 1) {
+  for (let i = 0; i < 500; i += 1) {
     const row = await prisma.session.findUnique({ where: { id } });
     if (row.status !== 'ACTIVE') return { status: row.status, reason: row.metadata?.endReason };
     await new Promise((r) => setTimeout(r, 10));

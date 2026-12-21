@@ -67,7 +67,7 @@ const auth = (r, token = jwt) => r.set('Authorization', `Bearer ${token}`);
 
 /** The hub writes its audit rows fire-and-forget: wait for one. */
 async function auditFor(action, resourceId) {
-  for (let i = 0; i < 100; i += 1) {
+  for (let i = 0; i < 500; i += 1) {
     const row = await prisma.auditLog.findFirst({ where: { orgId: org.id, action, resourceId } });
     if (row) return row;
     await new Promise((r) => setTimeout(r, 20));
@@ -507,7 +507,7 @@ describe('Files session lifecycle (hub)', () => {
   }
 
   async function settle(id) {
-    for (let i = 0; i < 200; i += 1) {
+    for (let i = 0; i < 2000; i += 1) {
       const row = await prisma.session.findUnique({ where: { id } });
       if (row.status !== 'ACTIVE') return row;
       await new Promise((r) => setImmediate(r));

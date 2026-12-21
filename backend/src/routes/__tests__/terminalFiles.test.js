@@ -299,11 +299,12 @@ describe('browse, mkdir, rename, delete', () => {
     expect(data.entries.find((e) => e.name === 'link')).toMatchObject({ type: 'symlink', linkTarget: '/etc/hosts' });
 
     // The stale part file (no Redis state, over a day old) is swept in the
-    // background, and audited; the recent one is not.
-    await new Promise((r) => setTimeout(r, 100));
+    // background, and audited; the recent one is not. Poll: the sweep runs
+    // after the listing has been answered.
+    const [swept] = await waitForAudits({ orgId: org.id, action: 'session.file.delete', resourceId: s.id });
     expect(fs.existsSync(path.join(h, '.big.iso.shellius-part-AAAAAAAAAAAAAAAAAAAAAA'))).toBe(false);
     expect(fs.existsSync(path.join(h, '.mine.txt.shellius-part-BBBBBBBBBBBBBBBBBBBBBB'))).toBe(true);
-    expect((await lastAudit('session.file.delete', s.id)).metadata).toMatchObject({
+    expect(swept.metadata).toMatchObject({
       path: `${HOME}/.big.iso.shellius-part-AAAAAAAAAAAAAAAAAAAAAA`,
       reason: 'STALE_PART_FILE',
       automatic: true,
@@ -771,7 +772,7 @@ describe('chunk uploads: bounded memory and in-flight caps (#2)', () => {
     const done = chunk.write(body);
     body.write(buf.subarray(0, 512 * 1024));
     // Half the body is already on the target before the rest has arrived.
-    for (let i = 0; i < 50 && s.sftp.calls.filter((c) => c === 'write').length === 0; i += 1) {
+    for (let i = 0; i < 500 && s.sftp.calls.filter((c) => c === 'write').length === 0; i += 1) {
       await new Promise((r) => setTimeout(r, 10));
     }
     expect(s.sftp.calls.filter((c) => c === 'write').length).toBeGreaterThan(0);
@@ -940,7 +941,10 @@ describe('part files: exclusive create, no symlink swaps, session-end races (#9)
     const body = manualBody();
     const done = chunk.write(body);
     body.write(buf.subarray(0, 300 * 1024));
-    await new Promise((r) => setTimeout(r, 30));
+    // End the session only once part of the body has reached the target.
+    for (let i = 0; i < 500 && s.sftp.calls.filter((c) => c === 'write').length === 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
     await hub.end(s.id, 'expired');
     body.end(buf.subarray(300 * 1024));
     await expect(done).rejects.toBeTruthy();
