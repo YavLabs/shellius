@@ -233,6 +233,19 @@ async function homeOf(rec, sftp) {
   return st.home;
 }
 
+/**
+ * Open (and cache) a session's SFTP channel now rather than on the first file
+ * call — Files sessions (2.2.0) do this at open, so a target that refuses
+ * SFTP fails the open instead of the first listing.
+ * @returns {Promise<string>} the SFTP home directory
+ */
+export async function openChannel(sessionId) {
+  const rec = hub.get(sessionId);
+  if (!rec || rec.ended) throw sessionGone();
+  const sftp = await getSftp(rec);
+  return homeOf(rec, sftp);
+}
+
 /** Map an SFTP status error to the contract's error codes. */
 function sftpError(err, path, { failure } = {}) {
   if (err instanceof ApiError) return err;
@@ -499,12 +512,16 @@ export function ifRangeMatches(header, { etag, lastModified }) {
 // ---------------------------------------------------------------------------
 
 function ownedRecord(sessionId, owner) {
+  let rec;
   try {
-    return hub.requireOwned(sessionId, owner.userId, owner.orgId);
+    rec = hub.requireOwned(sessionId, owner.userId, owner.orgId);
   } catch (err) {
     if (err instanceof hub.HubError) throw new ApiError(err.httpStatus, err.message, { code: err.code });
     throw err;
   }
+  // Any file API call is activity: resets a Files session's idle timer.
+  hub.touch(rec.id);
+  return rec;
 }
 
 function effectiveSessionMode(rec, settings) {
@@ -731,10 +748,97 @@ export async function stat(sessionId, owner, { path } = {}) {
 // Changes (FULL only)
 // ---------------------------------------------------------------------------
 
-/** POST /sessions/:id/files/mkdir */
-export async function mkdir(sessionId, owner, { path }) {
-  const { rec, sftp, home } = await context(sessionId, owner, { need: 'FULL', action: ACTIONS.mkdir, auditMeta: { path } });
+export const MAX_MKDIR_PATHS = 500;
+// Folders one batch mkdir may have to create, ancestors included.
+const MAX_MKDIR_CREATES = 5000;
+export const MAX_BATCH_ITEMS = 1000;
+
+/**
+ * mkdir -p for one or more paths (2.2.0 folder uploads): every missing
+ * ancestor is created, shallowest first; an existing folder (or a link to
+ * one) is fine; anything else in the way is NOT_A_DIRECTORY. Each folder
+ * actually created is audited. Stops at the first failure.
+ * @returns {Promise<string[]>} the folders created
+ */
+async function mkdirParents(rec, owner, sftp, targets) {
+  const wanted = new Set();
+  for (const t of targets) {
+    let cur = t;
+    while (cur !== '/' && !wanted.has(cur)) {
+      wanted.add(cur);
+      if (wanted.size > MAX_MKDIR_CREATES) {
+        throw new ApiError(400, `Too many folders in one request (max ${MAX_MKDIR_CREATES})`, { code: 'TOO_MANY_ITEMS' });
+      }
+      cur = posix.dirname(cur);
+    }
+  }
+  const ordered = [...wanted].sort((a, b) => a.split('/').length - b.split('/').length || (a < b ? -1 : a > b ? 1 : 0));
+  const created = [];
+  for (const dir of ordered) {
+    assertLive(rec);
+    await withDenialAudit(rec, owner, ACTIONS.mkdir, { path: dir, parents: true }, async () => {
+      let attrs = await lstatOrNull(sftp, dir);
+      if (attrs && typeOf(attrs.mode) === 'symlink') {
+        // mkdir -p follows a link to a folder, like the shell does.
+        attrs = await call(sftp, 'stat', dir).catch(() => attrs);
+      }
+      if (attrs) {
+        if (typeOf(attrs.mode) !== 'dir') throw new ApiError(400, `Not a folder: ${dir}`, { code: 'NOT_A_DIRECTORY' });
+        return;
+      }
+      try {
+        await call(sftp, 'mkdir', dir);
+      } catch (err) {
+        // Lost a race with someone creating it: fine if it is a folder now.
+        const now = err?.code === SFTP.FAILURE ? await lstatOrNull(sftp, dir).catch(() => null) : null;
+        if (now && typeOf(now.mode) === 'dir') return;
+        throw sftpError(err, dir, { failure: new ApiError(409, `Could not create ${dir}`, { code: 'ALREADY_EXISTS' }) });
+      }
+      created.push(dir);
+      await audit(rec, owner, ACTIONS.mkdir, { path: dir, parents: true });
+    });
+  }
+  return created;
+}
+
+/**
+ * POST /sessions/:id/files/mkdir — `{ path, parents? }` → `{ entry }`, or the
+ * batch form `{ paths: [...], parents? }` → `{ entries }` (max 500).
+ */
+export async function mkdir(sessionId, owner, { path, paths, parents = false }) {
+  const batch = Array.isArray(paths);
+  const { rec, sftp, home } = await context(sessionId, owner, {
+    need: 'FULL',
+    action: ACTIONS.mkdir,
+    auditMeta: batch ? { paths: paths.slice(0, 50), count: paths.length } : { path },
+  });
+  if (batch) {
+    if (paths.length === 0 || paths.length > MAX_MKDIR_PATHS) {
+      throw new ApiError(400, `paths must list 1 to ${MAX_MKDIR_PATHS} folders`, { code: 'TOO_MANY_ITEMS' });
+    }
+    const targets = [...new Set(paths.map((p) => resolvePath(p, home)))];
+    if (parents) {
+      await mkdirParents(rec, owner, sftp, targets);
+    } else {
+      for (const t of targets) {
+        assertLive(rec);
+        await mkdirOne(rec, owner, sftp, t);
+      }
+    }
+    const entries = [];
+    for (const t of targets) entries.push(await entryFor(sftp, t));
+    return { entries };
+  }
   const target = resolvePath(path, home);
+  if (parents) {
+    await mkdirParents(rec, owner, sftp, [target]);
+    return { entry: await entryFor(sftp, target) };
+  }
+  await mkdirOne(rec, owner, sftp, target);
+  return { entry: await entryFor(sftp, target) };
+}
+
+async function mkdirOne(rec, owner, sftp, target) {
   await withDenialAudit(rec, owner, ACTIONS.mkdir, { path: target }, async () => {
     if (await lstatOrNull(sftp, target)) {
       throw new ApiError(409, `Already exists: ${target}`, { code: 'ALREADY_EXISTS' });
@@ -746,7 +850,6 @@ export async function mkdir(sessionId, owner, { path }) {
     }
   });
   await audit(rec, owner, ACTIONS.mkdir, { path: target });
-  return { entry: await entryFor(sftp, target) };
 }
 
 const supportsPosixRename = (sftp) => sftp?._extensions?.['posix-rename@openssh.com'] === '1';
@@ -796,31 +899,270 @@ export async function rename(sessionId, owner, { from, to, overwrite = false }) 
   return { entry: await entryFor(sftp, dst) };
 }
 
-/** DELETE /sessions/:id/files — a file, a symlink (not its target) or an empty folder. */
-export async function remove(sessionId, owner, { path }) {
-  const { rec, sftp, home } = await context(sessionId, owner, { need: 'FULL', action: ACTIONS.delete, auditMeta: { path } });
-  const target = resolvePath(path, home);
-  const attrs = await withDenialAudit(rec, owner, ACTIONS.delete, { path: target }, async () => {
-    const found = await lstatOrNull(sftp, target);
-    if (!found) throw new ApiError(404, `No such file or folder: ${target}`, { code: 'PATH_NOT_FOUND' });
-    const kind = typeOf(found.mode);
-    try {
-      if (kind === 'dir') await call(sftp, 'rmdir', target);
-      else await call(sftp, 'unlink', target);
-    } catch (err) {
-      // OpenSSH answers a non-empty rmdir with a bare FAILURE.
-      throw sftpError(err, target, {
-        failure:
-          kind === 'dir'
-            ? new ApiError(409, `Folder is not empty: ${target}`, { code: 'NOT_EMPTY' })
-            : new ApiError(409, `Could not delete ${target}`, { code: 'SFTP_FAILURE' }),
-      });
-    }
-    return found;
+function itemFailure(path, err) {
+  if (err instanceof ApiError) return { path, code: err.code || 'SFTP_FAILURE', message: err.message };
+  const mapped = sftpError(err, path);
+  return { path, code: mapped.code || 'SFTP_FAILURE', message: mapped.message };
+}
+
+/**
+ * Real path of a folder on the target (symlinks resolved by the SFTP
+ * server), for the "into itself" check of a move.
+ */
+async function realpathOf(sftp, path) {
+  try {
+    return await call(sftp, 'realpath', path);
+  } catch {
+    return path;
+  }
+}
+
+/**
+ * POST /sessions/:id/files/move — move several items into a folder (the
+ * Files page's drag and drop). FULL only; each item is moved, refused and
+ * audited (`session.file.rename`) on its own, like a rename. A folder can't
+ * be moved into itself or one of its own subfolders (INVALID_MOVE).
+ *
+ * @returns {Promise<{ moved: object[], failed: {path,code,message}[] }>}
+ */
+export async function move(sessionId, owner, { paths, to, overwrite = false }) {
+  const { rec, sftp, home } = await context(sessionId, owner, {
+    need: 'FULL',
+    action: ACTIONS.rename,
+    auditMeta: { to, count: Array.isArray(paths) ? paths.length : 0 },
   });
+  if (!Array.isArray(paths) || paths.length === 0 || paths.length > MAX_BATCH_ITEMS) {
+    throw new ApiError(400, `paths must list 1 to ${MAX_BATCH_ITEMS} items`, { code: 'TOO_MANY_ITEMS' });
+  }
+  const dest = resolvePath(to, home);
+  let destAttrs;
+  try {
+    destAttrs = await call(sftp, 'stat', dest); // a link to a folder is a fine destination
+  } catch (err) {
+    throw sftpError(err, dest);
+  }
+  if (typeOf(destAttrs.mode) !== 'dir') throw new ApiError(400, `Not a folder: ${dest}`, { code: 'NOT_A_DIRECTORY' });
+  const realDest = await realpathOf(sftp, dest);
+
+  const moved = [];
+  const failed = [];
+  const seen = new Set();
+  for (const raw of paths) {
+    assertLive(rec);
+    let src;
+    try {
+      src = resolvePath(raw, home);
+    } catch (err) {
+      failed.push(itemFailure(String(raw), err));
+      continue;
+    }
+    if (seen.has(src)) continue;
+    seen.add(src);
+    const dst = dest === '/' ? `/${posix.basename(src)}` : `${dest}/${posix.basename(src)}`;
+    try {
+      const existing = await withDenialAudit(rec, owner, ACTIONS.rename, { from: src, to: dst, via: 'move' }, async () => {
+        if (src === '/') throw new ApiError(400, 'The root folder cannot be moved', { code: 'INVALID_MOVE' });
+        const srcAttrs = await lstatOrNull(sftp, src);
+        if (!srcAttrs) throw new ApiError(404, `No such file or folder: ${src}`, { code: 'PATH_NOT_FOUND' });
+        if (posix.dirname(src) === dest || src === dst) {
+          throw new ApiError(400, `Already in ${dest}: ${src}`, { code: 'INVALID_MOVE' });
+        }
+        if (typeOf(srcAttrs.mode) === 'dir') {
+          // Lexically and after resolving links: never into itself or below.
+          const realSrc = await realpathOf(sftp, src);
+          const inside = (d, s) => d === s || d.startsWith(s === '/' ? '/' : `${s}/`);
+          if (inside(dest, src) || inside(realDest, realSrc)) {
+            throw new ApiError(400, `A folder cannot be moved into itself or one of its subfolders: ${src}`, { code: 'INVALID_MOVE' });
+          }
+        }
+        const found = await lstatOrNull(sftp, dst);
+        if (found && !overwrite) throw new ApiError(409, `Already exists: ${dst}`, { code: 'ALREADY_EXISTS' });
+        if (found && typeOf(found.mode) === 'dir') throw new ApiError(400, `Cannot replace a folder: ${dst}`, { code: 'IS_A_DIRECTORY' });
+        try {
+          await moveInto(sftp, src, dst, { overwrite, targetExists: !!found });
+        } catch (err) {
+          throw sftpError(err, dst, { failure: new ApiError(409, `Could not move to ${dst}`, { code: 'ALREADY_EXISTS' }) });
+        }
+        return found;
+      });
+      await audit(rec, owner, ACTIONS.rename, { from: src, to: dst, overwrite: !!existing, via: 'move' });
+      moved.push(await entryFor(sftp, dst));
+    } catch (err) {
+      if (rec.ended) throw sessionGone();
+      failed.push(itemFailure(src, err));
+    }
+  }
+  return { moved, failed };
+}
+
+function deleteLimit(maxFiles, extra = {}) {
+  return new ApiError(413, `Folder is too large to delete in one go (limit ${maxFiles} files)`, {
+    code: 'DELETE_LIMIT_EXCEEDED',
+    details: { maxFiles, ...extra },
+  });
+}
+
+/**
+ * Remove a folder and everything in it. The whole tree is walked first with
+ * the zip walk's bounds (zipMaxFiles files, +10,000 other entries, 64
+ * levels) so nothing is deleted when it is too big; links are removed, never
+ * followed (each folder is lstat-ed before it is read, and again before its
+ * contents are removed). Holds a transfer slot while it runs.
+ * @returns {Promise<{ fileCount: number, dirCount: number }>} what was removed
+ */
+async function removeTree(rec, sftp, root, settings, counts) {
+  const release = acquireSlot(rec.id, Symbol('delete-walk'));
+  try {
+    let walk;
+    try {
+      walk = await walkFrom(sftp, root, [{ rel: '', depth: 0 }], {
+        maxFiles: settings.zipMaxFiles,
+        maxBytes: Number.MAX_SAFE_INTEGER,
+        keepAll: true,
+      });
+    } catch (err) {
+      if (err?.code === 'ZIP_LIMIT_EXCEEDED') throw deleteLimit(settings.zipMaxFiles, err.details);
+      throw err;
+    }
+    const absOf = (rel) => (rel ? `${root === '/' ? '' : root}/${rel}` : root);
+    const byParent = new Map();
+    for (const f of [...walk.files.map((x) => x.rel), ...walk.others.map((x) => x.rel)]) {
+      const parent = f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : '';
+      if (!byParent.has(parent)) byParent.set(parent, []);
+      byParent.get(parent).push(f);
+    }
+    const order = ['', ...walk.dirs];
+    const gone = [];
+    const isUnder = (rel, base) => rel === base || rel.startsWith(`${base}/`);
+    for (const dirRel of order) {
+      assertLive(rec);
+      if (gone.some((g) => isUnder(dirRel, g))) continue;
+      const attrs = await lstatOrNull(sftp, absOf(dirRel));
+      if (!attrs || typeOf(attrs.mode) !== 'dir') {
+        // Replaced (by a link, say) since the walk: leave it alone.
+        gone.push(dirRel);
+        continue;
+      }
+      for (const rel of byParent.get(dirRel) || []) {
+        try {
+          await call(sftp, 'unlink', absOf(rel));
+          counts.fileCount += 1;
+        } catch (err) {
+          throw sftpError(err, absOf(rel));
+        }
+      }
+    }
+    for (const dirRel of [...order].reverse()) {
+      assertLive(rec);
+      if (gone.some((g) => isUnder(dirRel, g))) {
+        throw new ApiError(409, `Folder changed while it was being deleted: ${absOf(dirRel)}`, { code: 'NOT_EMPTY' });
+      }
+      try {
+        await call(sftp, 'rmdir', absOf(dirRel));
+        counts.dirCount += 1;
+      } catch (err) {
+        throw sftpError(err, absOf(dirRel), {
+          failure: new ApiError(409, `Folder is not empty: ${absOf(dirRel)}`, { code: 'NOT_EMPTY' }),
+        });
+      }
+    }
+    return counts;
+  } finally {
+    release();
+  }
+}
+
+/** Delete one item (file, link, empty folder, or with `recursive` a whole folder). Audited. */
+async function removeOne(rec, owner, sftp, settings, target, { recursive }) {
+  const counts = { fileCount: 0, dirCount: 0 };
+  let attrs;
+  try {
+    attrs = await withDenialAudit(rec, owner, ACTIONS.delete, { path: target, ...(recursive ? { recursive: true } : {}) }, async () => {
+      if (target === '/') throw new ApiError(400, 'The root folder cannot be deleted', { code: 'INVALID_PATH' });
+      const found = await lstatOrNull(sftp, target);
+      if (!found) throw new ApiError(404, `No such file or folder: ${target}`, { code: 'PATH_NOT_FOUND' });
+      const kind = typeOf(found.mode);
+      if (kind === 'dir' && recursive) {
+        await removeTree(rec, sftp, target, settings, counts);
+        return found;
+      }
+      try {
+        if (kind === 'dir') await call(sftp, 'rmdir', target);
+        else await call(sftp, 'unlink', target);
+      } catch (err) {
+        // OpenSSH answers a non-empty rmdir with a bare FAILURE.
+        throw sftpError(err, target, {
+          failure:
+            kind === 'dir'
+              ? new ApiError(409, `Folder is not empty: ${target}`, { code: 'NOT_EMPTY' })
+              : new ApiError(409, `Could not delete ${target}`, { code: 'SFTP_FAILURE' }),
+        });
+      }
+      return found;
+    });
+  } catch (err) {
+    // A recursive delete that failed half way still removed something:
+    // that is recorded too, so the audit trail matches the target.
+    if (counts.fileCount || counts.dirCount) {
+      await audit(rec, owner, ACTIONS.delete, { path: target, type: 'dir', recursive: true, partial: true, ...counts }).catch(() => {});
+    }
+    throw err;
+  }
   const type = typeOf(attrs.mode);
-  await audit(rec, owner, ACTIONS.delete, { path: target, type, size: Number(attrs.size) || 0 });
-  return { path: target };
+  await audit(rec, owner, ACTIONS.delete, {
+    path: target,
+    type,
+    size: Number(attrs.size) || 0,
+    ...(recursive && type === 'dir' ? { recursive: true, ...counts } : {}),
+  });
+  return { path: target, type, ...(recursive && type === 'dir' ? counts : {}) };
+}
+
+/**
+ * DELETE /sessions/:id/files with a body `{ paths: [...], recursive? }`:
+ * each item deleted (and audited) on its own. FULL only.
+ * @returns {Promise<{ deleted: string[], failed: {path,code,message}[] }>}
+ */
+export async function removeMany(sessionId, owner, { paths, recursive = false }) {
+  const { rec, settings, sftp, home } = await context(sessionId, owner, {
+    need: 'FULL',
+    action: ACTIONS.delete,
+    auditMeta: { count: Array.isArray(paths) ? paths.length : 0, ...(recursive ? { recursive: true } : {}) },
+  });
+  if (!Array.isArray(paths) || paths.length === 0 || paths.length > MAX_BATCH_ITEMS) {
+    throw new ApiError(400, `paths must list 1 to ${MAX_BATCH_ITEMS} items`, { code: 'TOO_MANY_ITEMS' });
+  }
+  const deleted = [];
+  const failed = [];
+  const seen = new Set();
+  for (const raw of paths) {
+    assertLive(rec);
+    let target;
+    try {
+      target = resolvePath(raw, home);
+    } catch (err) {
+      failed.push(itemFailure(String(raw), err));
+      continue;
+    }
+    if (seen.has(target)) continue;
+    seen.add(target);
+    try {
+      await removeOne(rec, owner, sftp, settings, target, { recursive });
+      deleted.push(target);
+    } catch (err) {
+      if (rec.ended) throw sessionGone();
+      failed.push(itemFailure(target, err));
+    }
+  }
+  return { deleted, failed };
+}
+
+/** DELETE /sessions/:id/files — a file, a symlink (not its target) or an empty folder. */
+export async function remove(sessionId, owner, { path, recursive = false }) {
+  const { rec, settings, sftp, home } = await context(sessionId, owner, { need: 'FULL', action: ACTIONS.delete, auditMeta: { path } });
+  const target = resolvePath(path, home);
+  const result = await removeOne(rec, owner, sftp, settings, target, { recursive });
+  return recursive && result.type === 'dir' ? { path: target, fileCount: result.fileCount, dirCount: result.dirCount } : { path: target };
 }
 
 // ---------------------------------------------------------------------------
@@ -1331,13 +1673,58 @@ function zipLimit(maxFiles, maxBytes, extra = {}) {
  * descended into after an lstat of its own path says it is a real folder
  * (not just because the listing that contained it said so).
  */
-async function walkTree(sftp, root, { maxFiles, maxBytes, maxEntries = maxFiles + ZIP_EXTRA_ENTRIES, maxDepth = ZIP_MAX_DEPTH }) {
-  const files = [];
+async function walkTree(sftp, root, limits) {
+  return walkFrom(sftp, root, [{ rel: '', depth: 0 }], limits);
+}
+
+/**
+ * Walk a selection of items that share the parent folder `root` (multi-path
+ * zip, 2.2.0): files are taken as they are, folders walked exactly like
+ * walkTree, links and anything else listed as skipped. One budget covers the
+ * whole selection. Entry paths are relative to `root`.
+ */
+async function walkSelection(sftp, root, names, limits) {
+  const { maxFiles, maxBytes, maxEntries = maxFiles + ZIP_EXTRA_ENTRIES } = limits;
+  const seed = { files: [], skipped: [], totalBytes: 0, visited: 0 };
+  const queue = [];
+  for (const name of names) {
+    const abs = `${root === '/' ? '' : root}/${name}`;
+    seed.visited += 1;
+    if (seed.visited > maxEntries) throw zipLimit(maxFiles, maxBytes, { maxEntries });
+    let attrs;
+    try {
+      attrs = await call(sftp, 'lstat', abs);
+    } catch (err) {
+      throw sftpError(err, abs);
+    }
+    const type = typeOf(attrs.mode);
+    if (type === 'dir') queue.push({ rel: name, depth: 1 });
+    else if (type === 'file') {
+      const size = Number(attrs.size) || 0;
+      seed.files.push({ rel: name, abs, size, mtime: attrs.mtime, mode: attrs.mode });
+      seed.totalBytes += size;
+      if (seed.files.length > maxFiles || seed.totalBytes > maxBytes) throw zipLimit(maxFiles, maxBytes);
+    } else if (type === 'symlink') seed.skipped.push({ path: name, reason: 'symbolic link (not followed)' });
+    else seed.skipped.push({ path: name, reason: 'not a regular file' });
+  }
+  return walkFrom(sftp, root, queue, limits, seed);
+}
+
+async function walkFrom(
+  sftp,
+  root,
+  queue,
+  { maxFiles, maxBytes, maxEntries = maxFiles + ZIP_EXTRA_ENTRIES, maxDepth = ZIP_MAX_DEPTH, keepAll = false },
+  seed = {}
+) {
+  const files = seed.files || [];
   const dirs = [];
-  const skipped = [];
-  let totalBytes = 0;
-  let visited = 0;
-  const queue = [{ rel: '', depth: 0 }];
+  const skipped = seed.skipped || [];
+  // keepAll (recursive delete): every non-folder entry, links and "other"
+  // included, by the folder that holds it — they are removed, not followed.
+  const others = [];
+  let totalBytes = seed.totalBytes || 0;
+  let visited = seed.visited || 0;
   const tooBig = (extra) => zipLimit(maxFiles, maxBytes, extra);
   while (queue.length) {
     const { rel, depth } = queue.shift();
@@ -1366,7 +1753,9 @@ async function walkTree(sftp, root, { maxFiles, maxBytes, maxEntries = maxFiles 
     if (rel) dirs.push(rel);
     for (const item of items) {
       const name = item.filename;
-      if (name === '.' || name === '..' || PART_RE.test(name) || name.includes('/')) continue;
+      if (name === '.' || name === '..' || name.includes('/')) continue;
+      // Shellius's own part files: never zipped; removed with their folder.
+      if (PART_RE.test(name) && !keepAll) continue;
       visited += 1;
       if (visited > maxEntries) throw tooBig({ maxEntries });
       const childRel = rel ? `${rel}/${name}` : name;
@@ -1379,11 +1768,16 @@ async function walkTree(sftp, root, { maxFiles, maxBytes, maxEntries = maxFiles 
         files.push({ rel: childRel, abs: `${abs === '/' ? '' : abs}/${name}`, size, mtime: item.attrs.mtime, mode: item.attrs.mode });
         totalBytes += size;
         if (files.length > maxFiles || totalBytes > maxBytes) throw tooBig();
-      } else if (type === 'symlink') skipped.push({ path: childRel, reason: 'symbolic link (not followed)' });
-      else skipped.push({ path: childRel, reason: 'not a regular file' });
+      } else if (type === 'symlink') {
+        skipped.push({ path: childRel, reason: 'symbolic link (not followed)' });
+        if (keepAll) others.push({ rel: childRel, type });
+      } else {
+        skipped.push({ path: childRel, reason: 'not a regular file' });
+        if (keepAll) others.push({ rel: childRel, type });
+      }
     }
   }
-  return { files, dirs, skipped, totalBytes };
+  return keepAll ? { files, dirs, skipped, totalBytes, others } : { files, dirs, skipped, totalBytes };
 }
 
 /** The zip limits still hold for a walk done earlier (settings may have tightened). */
@@ -1392,13 +1786,47 @@ function checkWalkLimits(walk, { maxFiles, maxBytes }) {
 }
 
 /** Walk for a zip while holding one of the session's transfer slots. */
-async function walkHoldingSlot(rec, sftp, root, settings) {
+async function walkHoldingSlot(rec, sftp, root, settings, names = null) {
   const release = acquireSlot(rec.id, Symbol('zip-walk'));
   try {
-    return await walkTree(sftp, root, { maxFiles: settings.zipMaxFiles, maxBytes: settings.maxBytes });
+    const limits = { maxFiles: settings.zipMaxFiles, maxBytes: settings.maxBytes };
+    return names ? await walkSelection(sftp, root, names, limits) : await walkTree(sftp, root, limits);
   } finally {
     release();
   }
+}
+
+export const MAX_ZIP_ITEMS = 1000;
+
+/**
+ * A multi-path zip selection: every path in the same parent folder, no
+ * duplicates, not the parent itself, at most MAX_ZIP_ITEMS.
+ * @returns {{ parent: string, names: string[] }}
+ */
+function zipSelection(paths, home) {
+  if (!Array.isArray(paths) || paths.length === 0) throw new ApiError(400, 'paths must be a non-empty list', { code: 'INVALID_PATH' });
+  if (paths.length > MAX_ZIP_ITEMS) {
+    throw new ApiError(400, `At most ${MAX_ZIP_ITEMS} items can be downloaded as one zip`, { code: 'TOO_MANY_ITEMS' });
+  }
+  const resolved = paths.map((p) => resolvePath(p, home));
+  const parent = posix.dirname(resolved[0]);
+  const names = [];
+  const seen = new Set();
+  for (const r of resolved) {
+    if (r === '/' || posix.dirname(r) !== parent) {
+      throw new ApiError(400, 'All items of a zip must be in the same folder', { code: 'NOT_SAME_FOLDER' });
+    }
+    const name = posix.basename(r);
+    if (seen.has(name)) continue;
+    seen.add(name);
+    names.push(name);
+  }
+  return { parent, names };
+}
+
+function selectionZipName(parent, count) {
+  const base = parent === '/' ? 'root' : posix.basename(parent);
+  return `${base}-${count}-items`;
 }
 
 function rememberWalk(st, ticket, walk) {
@@ -1407,14 +1835,34 @@ function rememberWalk(st, ticket, walk) {
 }
 
 /** POST /sessions/:id/files/download-ticket */
-export async function createDownloadTicket(sessionId, owner, { path, kind = 'file' }) {
+export async function createDownloadTicket(sessionId, owner, { path, paths, kind = 'file' }) {
+  const multi = Array.isArray(paths);
+  if (multi && kind !== 'zip') throw new ApiError(400, 'Several items can only be downloaded as a zip', { code: 'INVALID_PATH' });
   const action = kind === 'zip' ? ACTIONS.download_zip : ACTIONS.download;
-  const { rec, settings, sftp, home } = await context(sessionId, owner, { need: 'DOWNLOAD', action, auditMeta: { path } });
-  const target = resolvePath(path, home);
+  const { rec, settings, sftp, home } = await context(sessionId, owner, {
+    need: 'DOWNLOAD',
+    action,
+    auditMeta: multi ? { path: paths[0] ? posix.dirname(String(paths[0])) : null, itemCount: paths.length } : { path },
+  });
+  const selection = multi ? zipSelection(paths, home) : null;
+  const target = multi ? selection.parent : resolvePath(path, home);
   const extra = {};
   let walk = null;
 
-  if (kind === 'zip') {
+  if (multi) {
+    // Same pre-walk, limits, slot and denial audit as a folder zip, over the
+    // whole selection at once.
+    try {
+      walk = await walkHoldingSlot(rec, sftp, target, settings, selection.names);
+      extra.size = walk.totalBytes;
+      extra.fileCount = walk.files.length;
+    } catch (err) {
+      if (err.code === 'ZIP_LIMIT_EXCEEDED' || err.code === 'SFTP_PERMISSION_DENIED') {
+        await audit(rec, owner, `${ACTIONS.download_zip}.denied`, { path: target, itemCount: selection.names.length, reason: err.code });
+      }
+      throw err;
+    }
+  } else if (kind === 'zip') {
     const attrs = await lstatOrNull(sftp, target);
     if (!attrs) throw new ApiError(404, `No such folder: ${target}`, { code: 'PATH_NOT_FOUND' });
     if (typeOf(attrs.mode) !== 'dir') throw new ApiError(400, `Not a folder: ${target}`, { code: 'NOT_A_DIRECTORY' });
@@ -1466,6 +1914,7 @@ export async function createDownloadTicket(sessionId, owner, { path, kind = 'fil
       sessionId: rec.id,
       path: target,
       kind,
+      ...(multi ? { names: JSON.stringify(selection.names) } : {}),
       ip: owner.ip || '',
       userAgent: owner.userAgent || '',
     })
@@ -1486,6 +1935,7 @@ export async function createDownloadTicket(sessionId, owner, { path, kind = 'fil
     expiresAt: expiresAt.toISOString(),
     ...(extra.size !== undefined ? { size: extra.size } : {}),
     ...(extra.fileCount !== undefined ? { fileCount: extra.fileCount } : {}),
+    ...(multi ? { filename: `${selectionZipName(target, selection.names.length)}.zip`, itemCount: selection.names.length } : {}),
   };
 }
 
@@ -1664,8 +2114,20 @@ function zipName(rel) {
   return rel.split('/').map(zipSegment).join('/');
 }
 
+function ticketNames(meta) {
+  if (!meta.names) return null;
+  try {
+    const names = JSON.parse(meta.names);
+    if (Array.isArray(names) && names.length && names.every((n) => typeof n === 'string' && n && !n.includes('/'))) return names;
+  } catch {
+    /* fall through */
+  }
+  throw ticketInvalid();
+}
+
 async function serveZip({ rec, settings, sftp }, owner, meta, res, { shouldAudit, firstRecord, cachedWalk }) {
   const root = meta.path;
+  const names = ticketNames(meta);
   const attrs = await lstatOrNull(sftp, root);
   if (!attrs) throw new ApiError(404, `No such folder: ${root}`, { code: 'PATH_NOT_FOUND' });
   if (typeOf(attrs.mode) !== 'dir') throw new ApiError(400, `Not a folder: ${root}`, { code: 'NOT_A_DIRECTORY' });
@@ -1682,7 +2144,7 @@ async function serveZip({ rec, settings, sftp }, owner, meta, res, { shouldAudit
       checkWalkLimits(cachedWalk, limits);
       walk = cachedWalk;
     } else {
-      walk = await walkTree(sftp, root, limits);
+      walk = names ? await walkSelection(sftp, root, names, limits) : await walkTree(sftp, root, limits);
     }
     assertLive(rec);
   } catch (err) {
@@ -1693,7 +2155,8 @@ async function serveZip({ rec, settings, sftp }, owner, meta, res, { shouldAudit
     throw err;
   }
 
-  const folder = root === '/' ? 'root' : posix.basename(root);
+  // A selection is named after its folder and size: "<parent>-<n>-items".
+  const folder = names ? selectionZipName(root, names.length) : root === '/' ? 'root' : posix.basename(root);
   const audited = await shouldAudit(false);
   const startedAt = Date.now();
 
@@ -1809,6 +2272,7 @@ async function serveZip({ rec, settings, sftp }, owner, meta, res, { shouldAudit
     if (audited) {
       await audit(rec, owner, ACTIONS.download_zip, {
         path: root,
+        ...(names ? { itemCount: names.length, items: names.slice(0, 50) } : {}),
         fileCount,
         totalBytes,
         skippedCount: skipped.length,
@@ -1853,13 +2317,19 @@ async function cleanupSession(rec) {
 }
 
 hub.onEnd((rec) => cleanupSession(rec));
+// A transfer holding a slot (download, zip, upload chunks, a walk) keeps a
+// Files session from ending for idleness while it streams.
+hub.onBusyCheck((rec) => (states.get(rec.id)?.active.size || 0) > 0);
 
 export default {
+  openChannel,
   list,
   stat,
   mkdir,
   rename,
+  move,
   remove,
+  removeMany,
   createUpload,
   beginChunk,
   getUpload,
@@ -1875,4 +2345,4 @@ export default {
 };
 
 // Exported for tests only.
-export const __testing = { states, userChunksInFlight, cleanupSession, walkTree, resolvePath, SftpRangeReader, ChunkWriter };
+export const __testing = { states, userChunksInFlight, cleanupSession, walkTree, walkSelection, resolvePath, SftpRangeReader, ChunkWriter };

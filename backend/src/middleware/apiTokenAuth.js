@@ -47,6 +47,7 @@ export const FORBIDDEN_PREFIXES = [
   '/api/auth/sso',
   '/api/vault', // another person's personal vault, never
   '/api/terminal', // interactive shells belong to people
+  '/api/files', // so do Files page sessions (SFTP on a person's access)
   '/api/tokens', // a token must not mint or revoke tokens
   '/api/service-accounts',
 ];

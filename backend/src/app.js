@@ -43,6 +43,7 @@ import quickConnectRouter from './routes/quickConnect.js';
 import searchRouter from './routes/search.js';
 import lookupRouter from './routes/lookup.js';
 import terminalRouter from './routes/terminal.js';
+import filesRouter from './routes/files.js';
 import rolesRouter from './routes/roles.js';
 import apiTokensRouter from './routes/apiTokens.js';
 import serviceAccountsRouter from './routes/serviceAccounts.js';
@@ -167,6 +168,9 @@ app.use('/api/lookup', lookupRouter);
 // /api/terminal/ssh is intercepted on the http.Server before it reaches
 // Express (see terminalService.attachWebSocketServer), so no conflict.
 app.use('/api/terminal', terminalRouter);
+// Files page sessions (2.2.0) — SFTP only, no shell. File operations on them
+// go through /api/terminal/sessions/:id/files… like the terminal Files panel.
+app.use('/api/files', filesRouter);
 
 app.use(errorHandler);
 
