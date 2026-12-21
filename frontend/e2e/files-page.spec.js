@@ -111,8 +111,10 @@ function filesPage(page) {
     row: (name) => main.getByRole('row', { name: new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`) }),
     async open(hostname) {
       await page.getByRole('searchbox', { name: 'Search hosts' }).fill(hostname);
-      const openBtn = page.getByRole('button', { name: `Open files on ${hostname}` });
-      const connected = this.rail.getByRole('region', { name: 'Connected' }).getByRole('button', { name: new RegExp(hostname) });
+      // The rail labels servers by display name ("E2E ssh-alpha"), not hostname.
+      const label = auth.servers.find((s) => s.hostname === hostname)?.displayName || hostname;
+      const openBtn = page.getByRole('button', { name: `Open files on ${label}` });
+      const connected = this.rail.getByRole('region', { name: 'Connected' }).getByRole('button', { name: new RegExp(label) });
       await expect(openBtn.or(connected).first()).toBeVisible({ timeout: 20_000 });
       if (await openBtn.count()) await openBtn.click();
       else await connected.first().click();
@@ -130,7 +132,7 @@ function filesPage(page) {
       await expect(this.row(name)).toBeVisible({ timeout: 20_000 });
     },
     async newFolder(name) {
-      await main.getByRole('button', { name: /^New/ }).click();
+      await main.getByRole('button', { name: 'New', exact: true }).click();
       await page.getByRole('menuitem', { name: /New folder/ }).click();
       await page.getByLabel(/Folder name in/).fill(name);
       await page.getByRole('button', { name: 'Create' }).click();
@@ -179,7 +181,7 @@ test.describe('Files page', () => {
   test('requests files-only access from the page', async ({ page }) => {
     test.skip(!REQUEST_HOST, 'needs auth.filesPage.requestHost (an auto-approving host without access)');
     await page.getByRole('searchbox', { name: 'Search hosts' }).fill(REQUEST_HOST);
-    await page.getByRole('button', { name: `Request access to ${REQUEST_HOST}` }).click();
+    await page.getByRole('button', { name: new RegExp(`^Request access to (E2E )?${REQUEST_HOST}$`) }).click();
     await expect(page.getByRole('radio', { name: /Files only \(no shell\)/ })).toBeChecked();
     await page.getByPlaceholder(/Describe why/).fill('e2e: files-only access from the Files page');
     await page.getByRole('button', { name: 'Submit Request' }).click();

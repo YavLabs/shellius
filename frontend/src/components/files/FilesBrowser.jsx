@@ -395,6 +395,36 @@ function FilesBrowser({
     }
   }, [selection.focus]);
 
+  // Keyboard shortcuts listen on the <section>. After a dialog action the
+  // row that had focus is often gone (renamed, moved, deleted) and focus
+  // falls back to <body>, which silently disables Backspace/F2/Delete until
+  // the user clicks the list again. Put focus back once the new listing is
+  // on screen: on the item the action produced if there is one, otherwise on
+  // the browser itself.
+  const rootRef = useRef(null);
+  const pendingFocus = useRef(undefined);
+  const restoreFocusAfterLoad = (p = null) => {
+    pendingFocus.current = p;
+  };
+  const refocusIfLost = () => {
+    requestAnimationFrame(() => {
+      const active = document.activeElement;
+      if (!active || active === document.body) rootRef.current?.focus({ preventScroll: true });
+    });
+  };
+  useEffect(() => {
+    if (pendingFocus.current === undefined) return;
+    const p = pendingFocus.current;
+    pendingFocus.current = undefined;
+    const el = p ? itemRefs.current.get(p) : null;
+    if (el) {
+      select((st) => clickSelect(clearSelection(st), p));
+      el.focus({ preventScroll: false });
+    } else {
+      rootRef.current?.focus({ preventScroll: true });
+    }
+  }, [listing]);
+
   const onKeyDown = (e) => {
     if (isTyping(e.target) || !listing) return;
     const mod = e.metaKey || e.ctrlKey;
@@ -657,8 +687,10 @@ function FilesBrowser({
   return (
     <div className="flex min-h-0 min-w-0 flex-1 gap-2">
       <section
+        ref={rootRef}
+        tabIndex={-1}
         aria-label={`Files on ${label}`}
-        className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-lg border border-border bg-card"
+        className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-lg border border-border bg-card focus:outline-none"
         onKeyDown={onKeyDown}
         {...dnd.rootProps}
       >
@@ -777,10 +809,14 @@ function FilesBrowser({
         label={`Folder name in ${path || ''}`}
         submitLabel="Create"
         errorMessage={(err) => messageFor(err, 'Could not create the folder.')}
-        onClose={() => setNewFolderOpen(false)}
+        onClose={() => {
+          setNewFolderOpen(false);
+          refocusIfLost();
+        }}
         onSubmit={async (name) => {
           await makeDirectory(sessionId, joinPath(path, name));
           setNewFolderOpen(false);
+          restoreFocusAfterLoad(joinPath(path, name));
           recordTransfer({ action: 'session.file.mkdir', path: joinPath(path, name) });
           refresh();
         }}
@@ -792,13 +828,17 @@ function FilesBrowser({
         initialValue={renameTarget?.name || ''}
         submitLabel="Rename"
         errorMessage={(err) => messageFor(err, 'Rename failed.')}
-        onClose={() => setRenameTarget(null)}
+        onClose={() => {
+          setRenameTarget(null);
+          refocusIfLost();
+        }}
         onSubmit={async (name) => {
+          const to = joinPath(parentPath(renameTarget.path), name);
           if (name !== renameTarget.name) {
-            const to = joinPath(parentPath(renameTarget.path), name);
             await renameFile(sessionId, { from: renameTarget.path, to });
             recordTransfer({ action: 'session.file.rename', path: `${renameTarget.path} → ${to}` });
           }
+          restoreFocusAfterLoad(to);
           setRenameTarget(null);
           refresh();
         }}
@@ -815,18 +855,30 @@ function FilesBrowser({
         }
         confirmLabel="Delete"
         variant="destructive"
-        onConfirm={() => doDelete(deleteTargets)}
-        onCancel={() => setDeleteTargets(null)}
+        onConfirm={() => {
+          restoreFocusAfterLoad(null);
+          doDelete(deleteTargets);
+        }}
+        onCancel={() => {
+          setDeleteTargets(null);
+          refocusIfLost();
+        }}
       />
       <MoveDialog
         open={!!moveTargets}
         sessionId={sessionId}
         paths={moveTargets || []}
         startDir={path}
-        onClose={() => setMoveTargets(null)}
+        onClose={() => {
+          setMoveTargets(null);
+          refocusIfLost();
+        }}
         onMove={async (dir) => {
           const ok = await doMove(moveTargets, dir);
-          if (ok) setMoveTargets(null);
+          if (ok) {
+            restoreFocusAfterLoad(null);
+            setMoveTargets(null);
+          }
         }}
       />
     </div>

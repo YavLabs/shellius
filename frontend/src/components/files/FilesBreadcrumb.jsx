@@ -72,8 +72,9 @@ function FilesBreadcrumb({ serverLabel, path, home, onNavigate, dropDir, dropEna
 
   return (
     <nav aria-label="Folder path" className="flex min-w-[14rem] flex-1 basis-[20rem] items-center gap-1">
-      <ol ref={listRef} className="no-scrollbar flex min-w-0 items-center overflow-x-auto">
-        <li className="flex shrink-0 items-center">
+      {/* The server stays pinned; only the folder segments scroll. Inside the
+          scrolling list it was pushed off the left edge on deep paths. */}
+      <div className="flex shrink-0 items-center">
           <button
             type="button"
             onClick={() => onNavigate(home || '/')}
@@ -83,7 +84,8 @@ function FilesBreadcrumb({ serverLabel, path, home, onNavigate, dropDir, dropEna
             <Server className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
             <span className="max-w-[12rem] truncate">{serverLabel}</span>
           </button>
-        </li>
+      </div>
+      <ol ref={listRef} className="no-scrollbar flex min-w-0 items-center overflow-x-auto">
         {segments.map((seg, i) => {
           const last = i === segments.length - 1;
           return (
