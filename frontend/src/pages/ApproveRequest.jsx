@@ -5,6 +5,7 @@ import EnvironmentBadge from '@/components/shared/EnvironmentBadge';
 import UserCell from '@/components/shared/UserCell';
 import { getApprovalRequest, submitApprovalDecision } from '@/services/approvalService';
 import AuthShell from '@/components/auth/AuthShell';
+import { UploadRequestedBadge } from '@/components/access-requests/ApprovalCard';
 import { useAuth } from '@/context/AuthContext';
 
 function fmtDuration(seconds) {
@@ -191,6 +192,15 @@ function ApproveRequest() {
                       <span className="text-muted-foreground">Reason:</span>{' '}
                       <span className="text-foreground">{request.reason}</span>
                     </div>
+                    {request.fileUploadRequested && (
+                      <div className="space-y-1 pt-1">
+                        <UploadRequestedBadge />
+                        <p className="text-xs text-muted-foreground">
+                          Approving from this link grants upload as requested. To approve without upload, review the
+                          request in Shellius under Access requests.
+                        </p>
+                      </div>
+                    )}
                   </div>
 
                   <div>

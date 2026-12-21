@@ -39,6 +39,7 @@ import AccessSettings from '@/components/settings/AccessSettings';
 import OrganizationTab from '@/components/settings/OrganizationTab';
 import CaTab from '@/components/settings/CaTab';
 import QuickConnectSettings from '@/components/settings/QuickConnectSettings';
+import FileTransferSettings from '@/components/settings/FileTransferSettings';
 import PostureSettings from '@/components/settings/PostureSettings';
 import EmailTab from '@/components/settings/email/EmailTab';
 import StorageTab from '@/components/settings/StorageTab';
@@ -65,6 +66,7 @@ const SECTION_VIEWS = {
   organization: { render: () => <OrganizationTab /> },
   ca: { render: () => <CaTab /> },
   'quick-connect': { render: () => <QuickConnectSettings /> },
+  'file-transfer': { render: () => <FileTransferSettings /> },
   posture: { render: () => <PostureSettings /> },
   updates: { render: () => <UpdatesTab /> },
   email: { render: () => <EmailTab /> },

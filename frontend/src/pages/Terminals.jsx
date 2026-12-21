@@ -5,6 +5,7 @@ import { useQuickConnect } from '@/context/QuickConnectContext';
 import TerminalTabBar from '@/components/workspace/TerminalTabBar';
 import TerminalPaneArea from '@/components/workspace/TerminalPaneArea';
 import SessionsPanel from '@/components/workspace/SessionsPanel';
+import FilesPanel from '@/components/workspace/FilesPanel';
 import NewConnectionDialog from '@/components/workspace/NewConnectionDialog';
 import RunningSessionsList from '@/components/workspace/RunningSessionsList';
 import { barItems, itemTabId } from '@/lib/workspaceLayout';
@@ -44,6 +45,10 @@ function EmptyState({ onNewConnection }) {
       <div>
         <p className="text-sm font-medium text-foreground">No open terminals</p>
         <p className="mt-1 text-xs text-muted-foreground">Open a server connection or start a Quick Connect.</p>
+        <p className="mt-1 text-xs text-muted-foreground">
+          Need to copy files? Once connected, open the <span className="font-medium text-foreground">Files</span> panel
+          from the tab bar to upload and download.
+        </p>
       </div>
       <div className="flex items-center gap-2">
         <button
@@ -104,6 +109,16 @@ function Terminals() {
   const workspace = useTerminalWorkspace();
   const [newConnOpen, setNewConnOpen] = useState(false);
   const [sessionsOpen, setSessionsOpen] = useState(false);
+  // One side panel at a time: Sessions or Files.
+  const [filesOpen, setFilesOpen] = useState(false);
+  const toggleSessions = () => {
+    setSessionsOpen((v) => !v);
+    setFilesOpen(false);
+  };
+  const toggleFiles = () => {
+    setFilesOpen((v) => !v);
+    setSessionsOpen(false);
+  };
 
   const { tabs, activeTabId, selectTab, closeTab } = workspace;
 
@@ -184,7 +199,9 @@ function Terminals() {
         workspace={workspace}
         onNewConnection={() => setNewConnOpen(true)}
         sessionsOpen={sessionsOpen}
-        onToggleSessions={() => setSessionsOpen((v) => !v)}
+        onToggleSessions={toggleSessions}
+        filesOpen={filesOpen}
+        onToggleFiles={toggleFiles}
       />
 
       <DisconnectedBanner workspace={workspace} />
@@ -198,6 +215,8 @@ function Terminals() {
           )}
         </div>
         {sessionsOpen && <SessionsPanel workspace={workspace} onClose={() => setSessionsOpen(false)} onNewConnection={() => setNewConnOpen(true)} />}
+        {/* Always mounted (hidden when closed) so uploads keep running. */}
+        <FilesPanel workspace={workspace} open={filesOpen} onClose={() => setFilesOpen(false)} />
       </div>
 
       <NewConnectionDialog open={newConnOpen} onClose={() => setNewConnOpen(false)} />

@@ -11,6 +11,7 @@ import SubjectsPicker from '@/components/policies/SubjectsPicker';
 import SearchableSelect from '@/components/ui/SearchableSelect';
 import { SwitchField } from '@/components/ui/switch';
 import { listRoles } from '@/services/roleService';
+import { POLICY_FILE_TRANSFER_OPTIONS } from '@/lib/fileTransfer';
 
 const ENVIRONMENTS = ['demo', 'dev', 'staging', 'prod'];
 
@@ -649,8 +650,10 @@ function Step4({ form, onChange, errors }) {
         />
       </div>
 
-      {/* Phase 21A — key download + break-glass flags */}
+      {/* Phase 21A — key download + break-glass flags; 2.2.0 file transfer */}
       <div className="rounded-md border border-border p-4 space-y-4">
+        <FileTransferField value={form.fileTransfer} onChange={(v) => onChange('fileTransfer', v)} />
+
         <SwitchField
           label="Allow SSH key download"
           description="Risky. Users can download a short-lived key pair and connect from outside the web terminal. Logged as a distinct audit event."
@@ -665,6 +668,28 @@ function Step4({ form, onChange, errors }) {
           onCheckedChange={(v) => onChange('isBreakGlass', v)}
         />
       </div>
+    </div>
+  );
+}
+
+// File transfer (2.2.0) — what the web terminal's Files panel may do for
+// sessions under this policy. The API enforces it on every file call.
+export function FileTransferField({ value, onChange }) {
+  const current = POLICY_FILE_TRANSFER_OPTIONS.find((o) => o.value === value) || POLICY_FILE_TRANSFER_OPTIONS[1];
+  return (
+    <div>
+      <label className={labelCls} htmlFor="policy-file-transfer">
+        File transfer
+      </label>
+      <SearchableSelect
+        id="policy-file-transfer"
+        value={current.value}
+        onChange={(v) => v && onChange(v)}
+        options={POLICY_FILE_TRANSFER_OPTIONS.map(({ value: v, label }) => ({ value: v, label }))}
+        searchable={false}
+        clearable={false}
+      />
+      <p className="text-xs text-muted-foreground mt-1">{current.help}</p>
     </div>
   );
 }
@@ -696,6 +721,7 @@ function PolicyForm({ open, onClose, onSubmit, policy, onEvaluate }) {
       hardCutoff: false,
     },
     allowKeyDownload: false,
+    fileTransfer: 'DOWNLOAD_ONLY',
     isBreakGlass: false,
     approverGroupId: null,
     approverRoles: [],
@@ -738,6 +764,7 @@ function PolicyForm({ open, onClose, onSubmit, policy, onEvaluate }) {
             hardCutoff: !!policy.osProvisioning?.hardCutoff,
           },
           allowKeyDownload: !!policy.allowKeyDownload,
+          fileTransfer: policy.fileTransfer || 'DOWNLOAD_ONLY',
           isBreakGlass: !!policy.isBreakGlass,
           approverGroupId: policy.approverGroupId || null,
           approverRoles: policy.approverRoles || [],
@@ -798,6 +825,7 @@ function PolicyForm({ open, onClose, onSubmit, policy, onEvaluate }) {
         // Phase 21A — JIT provisioning fields must be persisted on save.
         osProvisioning: form.osProvisioning || {},
         allowKeyDownload: !!form.allowKeyDownload,
+        fileTransfer: form.fileTransfer || 'DOWNLOAD_ONLY',
         isBreakGlass: !!form.isBreakGlass,
         approverGroupId: form.approverGroupId || null,
         approverRoles: form.approverRoles || [],
