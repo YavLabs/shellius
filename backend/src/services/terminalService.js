@@ -1007,6 +1007,25 @@ export async function endAllSessionsForUser(orgId, userId, reason = 'revoked') {
   return ended;
 }
 
+/**
+ * Customer scope changed (a user's own scope, a group's scope, or a group
+ * membership that fed it): end those users' live sessions — terminals,
+ * Files sessions and RDP — the same way a role change does, since an open
+ * session was only scope-checked when it was opened. Best-effort, never
+ * throws.
+ *
+ * @param {string} orgId
+ * @param {string[]} userIds
+ * @returns {Promise<number>} sessions ended
+ */
+export async function endSessionsForScopeChange(orgId, userIds) {
+  let ended = 0;
+  for (const userId of new Set(userIds || [])) {
+    ended += await endAllSessionsForUser(orgId, userId, 'scope_changed');
+  }
+  return ended;
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -1031,4 +1050,11 @@ function safeClose(ws, code, reason) {
   }
 }
 
-export default { attachWebSocketServer, terminateSession, terminateActiveSessionsFor, endAllSessionsForUser, reconcileOrphanedSessions };
+export default {
+  attachWebSocketServer,
+  terminateSession,
+  terminateActiveSessionsFor,
+  endAllSessionsForUser,
+  endSessionsForScopeChange,
+  reconcileOrphanedSessions,
+};

@@ -88,6 +88,10 @@ const END_REASONS = {
   revoked: { title: 'Access revoked', body: 'An administrator revoked this access. Request access again if you still need it.' },
   terminated: { title: 'Session terminated', body: 'An administrator ended this session.' },
   closed: { title: 'Session closed', body: 'This Files session was closed.' },
+  scope_changed: {
+    title: 'Access changed',
+    body: 'Your customer access was changed, so open sessions were ended. Reconnect if this server is still yours to use.',
+  },
 };
 
 /** Copy for the "session ended" state, by end reason. */
