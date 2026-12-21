@@ -202,3 +202,108 @@ describe('transfer slots per user and stalled downloads (finding 2)', () => {
     }
   }, 20000);
 });
+
+// ---------------------------------------------------------------------------
+// Finding 3 — recursive delete vs folder swaps; INFO — batch budget
+// ---------------------------------------------------------------------------
+
+describe('recursive delete (finding 3, INFO batch budget)', () => {
+  const exists = (p) => fsp.lstat(p).then(() => true, () => false);
+
+  async function tree(s) {
+    // t/a/b/{f1,f2,f3}; victim/{f1,f2,f3} is "outside" (stands for /etc).
+    await fsp.mkdir(s.local(`${HOME}/t/a/b`), { recursive: true });
+    await fsp.mkdir(s.local(`${HOME}/victim`), { recursive: true });
+    for (const f of ['f1', 'f2', 'f3']) {
+      await fsp.writeFile(s.local(`${HOME}/t/a/b/${f}`), f);
+      await fsp.writeFile(s.local(`${HOME}/victim/${f}`), 'precious');
+    }
+  }
+
+  live('a folder swapped for a link mid-delete stops it (TREE_CHANGED); nothing outside is touched', async () => {
+    const s = await openSession('FULL');
+    await tree(s);
+    // Swap t/a/b for a link to victim right after its first file is gone:
+    // the next unlink by path would land in victim.
+    s.sftp.afterHooks.unlink = async (p) => {
+      if (p !== `${HOME}/t/a/b/f1`) return;
+      await fsp.rename(s.local(`${HOME}/t/a/b`), s.local(`${HOME}/t/a/b.moved`));
+      await fsp.symlink(s.local(`${HOME}/victim`), s.local(`${HOME}/t/a/b`));
+    };
+    const res = await auth(request(app).delete(`${api(s)}/files`)).query({ path: 't', recursive: true });
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe('TREE_CHANGED');
+    for (const f of ['f1', 'f2', 'f3']) expect(await exists(s.local(`${HOME}/victim/${f}`))).toBe(true);
+    const partial = await prisma.auditLog.findFirst({
+      where: { orgId: org.id, action: 'session.file.delete', resourceId: s.id },
+      orderBy: { createdAt: 'desc' },
+    });
+    expect(partial.metadata).toMatchObject({ partial: true, fileCount: 1 });
+    const denied = await prisma.auditLog.findFirst({ where: { orgId: org.id, action: 'session.file.delete.denied', resourceId: s.id } });
+    expect(denied.metadata).toMatchObject({ reason: 'TREE_CHANGED' });
+  });
+
+  live('a swapped ancestor is caught before the rmdir pass too', async () => {
+    const s = await openSession('FULL');
+    await tree(s);
+    // Once b's files are gone, swap a (b's parent) for a link to a folder
+    // holding an empty "b": the rmdir of t/a/b would remove victim/b.
+    await fsp.mkdir(s.local(`${HOME}/victim/b`));
+    s.sftp.afterHooks.unlink = async (p) => {
+      if (p !== `${HOME}/t/a/b/f3`) return;
+      await fsp.rename(s.local(`${HOME}/t/a`), s.local(`${HOME}/t/a.moved`));
+      await fsp.symlink(s.local(`${HOME}/victim`), s.local(`${HOME}/t/a`));
+    };
+    const res = await auth(request(app).delete(`${api(s)}/files`)).query({ path: 't', recursive: true });
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe('TREE_CHANGED');
+    expect(await exists(s.local(`${HOME}/victim/b`))).toBe(true);
+  });
+
+  live('a folder others can write to, owned by someone else → UNSAFE_TREE, nothing deleted', async () => {
+    const s = await openSession('FULL');
+    await tree(s);
+    const me = (await fsp.lstat(s.local(HOME))).uid;
+    s.sftp.attrsFor = (p, a) => (p === `${HOME}/t/a` ? { ...a, mode: 0o40777, uid: me + 1 } : a);
+    const res = await auth(request(app).delete(`${api(s)}/files`)).query({ path: 't', recursive: true });
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe('UNSAFE_TREE');
+    expect(res.body.error.message).toMatch(/other users/);
+    expect(await exists(s.local(`${HOME}/t/a/b/f1`))).toBe(true);
+
+    // Group/world-writable but the login user's own: fine.
+    s.sftp.attrsFor = (p, a) => (p === `${HOME}/t/a` ? { ...a, mode: 0o40777 } : a);
+    const ok = await auth(request(app).delete(`${api(s)}/files`)).query({ path: 't', recursive: true });
+    expect(ok.status).toBe(200);
+    expect(ok.body.data).toMatchObject({ fileCount: 3, dirCount: 3 });
+    expect(await exists(s.local(`${HOME}/t`))).toBe(false);
+
+    // Owned by someone else but not writable by others: fine too (the rule).
+    await tree(s);
+    s.sftp.attrsFor = (p, a) => (p === `${HOME}/t/a` ? { ...a, mode: 0o40755, uid: me + 1 } : a);
+    expect((await auth(request(app).delete(`${api(s)}/files`)).query({ path: 't', recursive: true })).status).toBe(200);
+  });
+
+  live('batch: one zipMaxFiles budget across items → 413 DELETE_LIMIT_EXCEEDED, nothing deleted', async () => {
+    await updateFileTransferSettings(org.id, { zipMaxFiles: 5 });
+    try {
+      const s = await openSession('FULL');
+      for (const d of ['one', 'two']) {
+        await fsp.mkdir(s.local(`${HOME}/${d}`), { recursive: true });
+        for (let i = 0; i < 3; i += 1) await fsp.writeFile(s.local(`${HOME}/${d}/f${i}`), 'x');
+      }
+      // Each folder alone fits (3 ≤ 5); together they don't (6 > 5).
+      const res = await auth(request(app).delete(`${api(s)}/files`)).send({ paths: ['one', 'two'], recursive: true });
+      expect(res.status).toBe(413);
+      expect(res.body.error.code).toBe('DELETE_LIMIT_EXCEEDED');
+      expect(await exists(s.local(`${HOME}/one/f0`))).toBe(true);
+      expect(await exists(s.local(`${HOME}/two/f0`))).toBe(true);
+
+      const single = await auth(request(app).delete(`${api(s)}/files`)).send({ paths: ['one'], recursive: true });
+      expect(single.status).toBe(200);
+      expect(single.body.data.deleted).toEqual([`${HOME}/one`]);
+    } finally {
+      await updateFileTransferSettings(org.id, { zipMaxFiles: 50000 });
+    }
+  });
+});

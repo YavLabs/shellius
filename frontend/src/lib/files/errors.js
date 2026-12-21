@@ -9,7 +9,9 @@ import { fileErrorCode, fileErrorMessage } from '@/lib/fileTransfer';
 const FILES_MESSAGES = {
   SFTP_UNAVAILABLE: 'This server does not offer SFTP, so Files cannot open it. Ask its administrator to enable the sftp subsystem in sshd.',
   SFTP_PERMISSION_DENIED: 'Permission denied: the server does not let this account open that path.',
-  DELETE_LIMIT_EXCEEDED: 'Too much to delete in one go (too many files inside). Delete smaller folders, or use a terminal.',
+  DELETE_LIMIT_EXCEEDED: 'Too much to delete in one go (too many files inside, counted across everything selected). Nothing was deleted. Delete smaller folders, or use a terminal.',
+  TREE_CHANGED: 'The folder changed while it was being deleted (a folder inside it was moved or replaced by a link), so the delete stopped. Nothing outside it was touched. Refresh and check what is left.',
+  UNSAFE_TREE: 'Not deleted: a folder inside can be changed by other users of the server (group- or world-writable and owned by someone else), so deleting everything in it is unsafe. Delete its contents yourself, or fix its permissions first.',
   INVALID_MOVE: 'That move is not possible: an item cannot go into itself, one of its own folders, or the folder it is already in.',
   NOT_SAME_FOLDER: 'Items in one zip must all come from the same folder.',
   TOO_MANY_ITEMS: 'Too many items selected for one zip (at most 1,000).',

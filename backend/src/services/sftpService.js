@@ -595,7 +595,15 @@ function audit(rec, owner, action, metadata = {}) {
  * already taken, a folder that isn't empty, a type clash) rather than from
  * Shellius's own mode checks — audited as `<action>.denied` just the same.
  */
-const TARGET_DENIAL_CODES = new Set(['SFTP_PERMISSION_DENIED', 'ALREADY_EXISTS', 'NOT_EMPTY', 'IS_A_DIRECTORY', 'NOT_A_DIRECTORY']);
+const TARGET_DENIAL_CODES = new Set([
+  'SFTP_PERMISSION_DENIED',
+  'ALREADY_EXISTS',
+  'NOT_EMPTY',
+  'IS_A_DIRECTORY',
+  'NOT_A_DIRECTORY',
+  'UNSAFE_TREE',
+  'TREE_CHANGED',
+]);
 
 async function withDenialAudit(rec, owner, action, meta, fn) {
   try {
@@ -1050,32 +1058,123 @@ function deleteLimit(maxFiles, extra = {}) {
   });
 }
 
+function treeChanged(abs) {
+  return new ApiError(409, `Folder changed while it was being deleted: ${abs} no longer leads where it did. Stopped; nothing outside the folder was touched.`, {
+    code: 'TREE_CHANGED',
+  });
+}
+
 /**
- * Remove a folder and everything in it. The whole tree is walked first with
- * the zip walk's bounds (zipMaxFiles files, +10,000 other entries, 64
- * levels) so nothing is deleted when it is too big; links are removed, never
- * followed (each folder is lstat-ed before it is read, and again before its
- * contents are removed). Holds a transfer slot while it runs.
- * @returns {Promise<{ fileCount: number, dirCount: number }>} what was removed
+ * uid of the login user, as far as SFTP can tell: the owner of its home
+ * folder. Null when unknown (then any folder others can write to is unsafe).
  */
-async function removeTree(rec, sftp, root, settings, counts) {
+async function loginUidOf(rec, sftp) {
+  const st = stateFor(rec.id);
+  if (st.loginUid === undefined) {
+    const home = await homeOf(rec, sftp);
+    const attrs = home && home !== '/' ? await lstatOrNull(sftp, home).catch(() => null) : null;
+    st.loginUid = attrs && Number.isInteger(attrs.uid) ? attrs.uid : null;
+  }
+  return st.loginUid;
+}
+
+/**
+ * Refuse a recursive delete of a tree that holds a folder other users can
+ * write to (group/other-writable) and that the login user doesn't own:
+ * whoever can write there can swap a folder for a link while the delete
+ * runs (UNSAFE_TREE).
+ */
+function assertSafeTree(root, rootAttrs, walk, loginUid) {
+  const absOf = (rel) => (rel ? `${root === '/' ? '' : root}/${rel}` : root);
+  const check = (rel, attrs) => {
+    if (!attrs || typeof attrs.mode !== 'number') return;
+    if ((attrs.mode & 0o022) === 0) return;
+    if (loginUid !== null && attrs.uid === loginUid) return;
+    throw new ApiError(
+      409,
+      `Not deleting ${root} with everything in it: ${absOf(rel)} can be changed by other users (it is group- or world-writable and owned by someone else), so its contents could be swapped while the delete runs. Delete what is inside it yourself, or fix its permissions first.`,
+      { code: 'UNSAFE_TREE', details: { path: absOf(rel) } }
+    );
+  };
+  check('', rootAttrs);
+  for (const [rel, attrs] of walk.dirAttrs || []) check(rel, attrs);
+}
+
+/**
+ * Walk a folder for a recursive delete, with the zip walk's bounds
+ * (zipMaxFiles files, +10,000 other entries, 64 levels), so nothing is
+ * deleted when it is too big. `budget` ({ files, entries }) is shared by the
+ * items of one batch and decremented. Holds a transfer slot while it walks.
+ */
+async function walkForDelete(rec, sftp, root, settings, budget = null) {
   const release = acquireSlot(rec, Symbol('delete-walk'));
   try {
+    const maxFiles = budget ? Math.max(0, budget.files) : settings.zipMaxFiles;
+    const maxEntries = budget ? Math.max(0, budget.entries) : settings.zipMaxFiles + ZIP_EXTRA_ENTRIES;
     let walk;
     try {
       walk = await walkFrom(sftp, root, [{ rel: '', depth: 0 }], {
-        maxFiles: settings.zipMaxFiles,
+        maxFiles,
         maxBytes: Number.MAX_SAFE_INTEGER,
+        maxEntries,
         keepAll: true,
       });
     } catch (err) {
-      if (err?.code === 'ZIP_LIMIT_EXCEEDED') throw deleteLimit(settings.zipMaxFiles, err.details);
+      if (err?.code === 'ZIP_LIMIT_EXCEEDED') throw deleteLimit(settings.zipMaxFiles, { ...err.details, ...(budget ? { batch: true } : {}) });
       throw err;
     }
+    if (budget) {
+      budget.files -= walk.files.length;
+      budget.entries -= walk.visited;
+    }
+    return walk;
+  } finally {
+    release();
+  }
+}
+
+/**
+ * Remove a folder and everything in it. Links are removed, never followed
+ * (each folder is lstat-ed before it is read, and again before its contents
+ * are removed). SFTP has no unlinkat, so every unlink/rmdir goes by path;
+ * before each one the real path of the folder it acts in must still be the
+ * one the walk started from (TREE_CHANGED otherwise), so a folder swapped
+ * for a link mid-delete can't redirect it outside the tree. A tree someone
+ * else could change is refused up front (UNSAFE_TREE). Holds a transfer
+ * slot while it runs.
+ * @returns {Promise<{ fileCount: number, dirCount: number }>} what was removed
+ */
+async function removeTree(rec, sftp, root, settings, counts, { walk: prewalk = null, rootAttrs = null } = {}) {
+  const walk = prewalk || (await walkForDelete(rec, sftp, root, settings));
+  assertSafeTree(root, rootAttrs || (await lstatOrNull(sftp, root)), walk, await loginUidOf(rec, sftp));
+  const release = acquireSlot(rec, Symbol('delete'));
+  try {
+    let realRoot;
+    try {
+      realRoot = await call(sftp, 'realpath', root);
+    } catch {
+      throw treeChanged(root);
+    }
     const absOf = (rel) => (rel ? `${root === '/' ? '' : root}/${rel}` : root);
+    const realOf = (rel) => (rel ? `${realRoot === '/' ? '' : realRoot}/${rel}` : realRoot);
+    const parentRel = (rel) => (rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '');
+    // The folder `abs` must still really be `expected`.
+    const assertWhere = async (abs, expected) => {
+      let real;
+      try {
+        real = await call(sftp, 'realpath', abs);
+      } catch {
+        throw treeChanged(abs);
+      }
+      if (real !== expected) {
+        logger.warn('sftpService: recursive delete stopped, tree changed', { sessionId: rec.id });
+        throw treeChanged(abs);
+      }
+    };
+
     const byParent = new Map();
     for (const f of [...walk.files.map((x) => x.rel), ...walk.others.map((x) => x.rel)]) {
-      const parent = f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : '';
+      const parent = parentRel(f);
       if (!byParent.has(parent)) byParent.set(parent, []);
       byParent.get(parent).push(f);
     }
@@ -1092,6 +1191,7 @@ async function removeTree(rec, sftp, root, settings, counts) {
         continue;
       }
       for (const rel of byParent.get(dirRel) || []) {
+        await assertWhere(absOf(dirRel), realOf(dirRel));
         try {
           await call(sftp, 'unlink', absOf(rel));
           counts.fileCount += 1;
@@ -1105,6 +1205,8 @@ async function removeTree(rec, sftp, root, settings, counts) {
       if (gone.some((g) => isUnder(dirRel, g))) {
         throw new ApiError(409, `Folder changed while it was being deleted: ${absOf(dirRel)}`, { code: 'NOT_EMPTY' });
       }
+      if (dirRel) await assertWhere(absOf(parentRel(dirRel)), realOf(parentRel(dirRel)));
+      else await assertWhere(posix.dirname(root), posix.dirname(realRoot));
       try {
         await call(sftp, 'rmdir', absOf(dirRel));
         counts.dirCount += 1;
@@ -1121,7 +1223,7 @@ async function removeTree(rec, sftp, root, settings, counts) {
 }
 
 /** Delete one item (file, link, empty folder, or with `recursive` a whole folder). Audited. */
-async function removeOne(rec, owner, sftp, settings, target, { recursive }) {
+async function removeOne(rec, owner, sftp, settings, target, { recursive, walk = null }) {
   const counts = { fileCount: 0, dirCount: 0 };
   let attrs;
   try {
@@ -1131,7 +1233,7 @@ async function removeOne(rec, owner, sftp, settings, target, { recursive }) {
       if (!found) throw new ApiError(404, `No such file or folder: ${target}`, { code: 'PATH_NOT_FOUND' });
       const kind = typeOf(found.mode);
       if (kind === 'dir' && recursive) {
-        await removeTree(rec, sftp, target, settings, counts);
+        await removeTree(rec, sftp, target, settings, counts, { walk, rootAttrs: found });
         return found;
       }
       try {
@@ -1183,8 +1285,8 @@ export async function removeMany(sessionId, owner, { paths, recursive = false })
   const deleted = [];
   const failed = [];
   const seen = new Set();
+  const targets = [];
   for (const raw of paths) {
-    assertLive(rec);
     let target;
     try {
       target = resolvePath(raw, home);
@@ -1194,8 +1296,42 @@ export async function removeMany(sessionId, owner, { paths, recursive = false })
     }
     if (seen.has(target)) continue;
     seen.add(target);
+    targets.push(target);
+  }
+
+  // Recursive: every folder of the batch is walked first against ONE
+  // zipMaxFiles budget, so a batch of many big folders can't multiply the
+  // limit — and nothing is deleted when the whole lot is too much.
+  const walks = new Map();
+  if (recursive) {
+    const budget = { files: settings.zipMaxFiles, entries: settings.zipMaxFiles + ZIP_EXTRA_ENTRIES };
+    for (const target of targets) {
+      assertLive(rec);
+      if (target === '/') continue;
+      const found = await lstatOrNull(sftp, target).catch(() => null);
+      if (!found || typeOf(found.mode) !== 'dir') continue;
+      try {
+        walks.set(target, await walkForDelete(rec, sftp, target, settings, budget));
+      } catch (err) {
+        if (err?.code !== 'DELETE_LIMIT_EXCEEDED') continue; // reported per item below
+        await audit(rec, owner, `${ACTIONS.delete}.denied`, {
+          path: target,
+          recursive: true,
+          count: targets.length,
+          reason: 'DELETE_LIMIT_EXCEEDED',
+        });
+        throw new ApiError(413, `Too much to delete in one go (limit ${settings.zipMaxFiles} files across the selection). Nothing was deleted.`, {
+          code: 'DELETE_LIMIT_EXCEEDED',
+          details: { maxFiles: settings.zipMaxFiles, batch: true },
+        });
+      }
+    }
+  }
+
+  for (const target of targets) {
+    assertLive(rec);
     try {
-      await removeOne(rec, owner, sftp, settings, target, { recursive });
+      await removeOne(rec, owner, sftp, settings, target, { recursive, walk: walks.get(target) || null });
       deleted.push(target);
     } catch (err) {
       if (rec.ended) throw sessionGone();
@@ -1771,6 +1907,9 @@ async function walkFrom(
   // keepAll (recursive delete): every non-folder entry, links and "other"
   // included, by the folder that holds it — they are removed, not followed.
   const others = [];
+  // keepAll: the lstat of every folder walked (rel -> attrs), for the
+  // recursive delete's "can someone else change this tree?" check.
+  const dirAttrs = new Map();
   let totalBytes = seed.totalBytes || 0;
   let visited = seed.visited || 0;
   const tooBig = (extra) => zipLimit(maxFiles, maxBytes, extra);
@@ -1789,6 +1928,7 @@ async function walkFrom(
         skipped.push({ path: rel, reason: typeOf(attrs.mode) === 'symlink' ? 'symbolic link (not followed)' : 'not a regular file' });
         continue;
       }
+      if (keepAll) dirAttrs.set(rel, attrs);
     }
     let items;
     try {
@@ -1825,7 +1965,7 @@ async function walkFrom(
       }
     }
   }
-  return keepAll ? { files, dirs, skipped, totalBytes, others } : { files, dirs, skipped, totalBytes };
+  return keepAll ? { files, dirs, skipped, totalBytes, others, dirAttrs, visited } : { files, dirs, skipped, totalBytes };
 }
 
 /** The zip limits still hold for a walk done earlier (settings may have tightened). */
