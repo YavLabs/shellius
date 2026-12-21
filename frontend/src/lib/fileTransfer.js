@@ -153,7 +153,7 @@ const ERROR_MESSAGES = {
   UPLOAD_INCOMPLETE: 'The server is still missing parts of the upload.',
   UPLOAD_COMPLETING: 'The server is already finishing this upload. Wait a moment and refresh.',
   CHUNK_CONFLICT: 'The file changed while it was being uploaded. Start the upload again.',
-  TOO_MANY_TRANSFERS: 'Too many transfers are running on this session. Wait for one to finish.',
+  TOO_MANY_TRANSFERS: 'Too many transfers are running (at most 3 per session, 6 across your sessions). Wait for one to finish.',
   CHUNK_IN_PROGRESS: 'Part of this upload is still being received. Try again in a moment.',
   TOKEN_NOT_ALLOWED_HERE: 'API tokens cannot be used for file transfer.',
   TICKET_INVALID: 'The download link expired. Try again.',

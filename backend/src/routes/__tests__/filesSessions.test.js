@@ -585,3 +585,106 @@ describe('Files session lifecycle (hub)', () => {
     expect((await settle(b)).metadata.endReason).toBe('shutdown');
   });
 });
+
+// ---------------------------------------------------------------------------
+// Security review #2, finding 2: reuse + caps; INFO: principal validated up front
+// ---------------------------------------------------------------------------
+
+describe('Files session reuse and caps (security review #2)', () => {
+  /** A fake live files record of the caller (no SSH), to fill the caps. */
+  async function fakeRec(meta = {}) {
+    const root = await makeRemoteRoot();
+    const row = await sessionService.create({
+      orgId: org.id,
+      userId: user.id,
+      sessionType: 'SFTP',
+      authMethod: 'certificate',
+      targetHost: '127.0.0.1',
+      targetPort: 22,
+      targetUser: 'tester',
+      metadata: { kind: 'files' },
+    });
+    hub.create({
+      kind: 'files',
+      id: row.id,
+      orgId: org.id,
+      userId: user.id,
+      client: new FakeClient(new FakeSftp(root)),
+      stream: null,
+      meta: { targetHost: '127.0.0.1', targetPort: 22, targetUser: 'tester', authMethod: 'certificate', ...meta },
+      fileTransfer: { mode: 'FULL' },
+    });
+    return row.id;
+  }
+
+  const sessionsForAr = (ar) => prisma.session.count({ where: { orgId: org.id, accessRequestId: ar.id } });
+
+  live('the same request again returns the open session (200, reused) — no second connection or row', async () => {
+    const ar = await approved();
+    const first = await openFiles({ requestId: ar.id });
+    expect(first.status).toBe(201);
+    expect(first.body.data).toMatchObject({ reused: false });
+    ssh.reset();
+    const again = await openFiles({ requestId: ar.id });
+    expect(again.status).toBe(200);
+    expect(again.body.data.reused).toBe(true);
+    expect(again.body.data.session.id).toBe(first.body.data.session.id);
+    expect(ssh.events).toHaveLength(0);
+    expect(await sessionsForAr(ar)).toBe(1);
+
+    // Two at once: one connection, one session.
+    const ar2 = await approved();
+    const both = await Promise.all([openFiles({ requestId: ar2.id }), openFiles({ requestId: ar2.id })]);
+    expect(both.map((r) => r.status).sort()).toEqual([200, 201]);
+    expect(both[0].body.data.session.id).toBe(both[1].body.data.session.id);
+    expect(await sessionsForAr(ar2)).toBe(1);
+    await hub.endAllForUser(user.id, org.id, 'closed');
+  });
+
+  live('reuse re-checks the grant: a revoked request does not hand the session back', async () => {
+    const ar = await approved();
+    const first = await openFiles({ requestId: ar.id });
+    expect(first.status).toBe(201);
+    await prisma.accessRequest.update({ where: { id: ar.id }, data: { status: 'REVOKED' } });
+    const again = await openFiles({ requestId: ar.id });
+    expect(again.status).toBe(409);
+    expect(again.body.error.code).toBe('ACCESS_REQUEST_NOT_APPROVED');
+    await hub.endAllForUser(user.id, org.id, 'closed');
+  });
+
+  live('caps: 2 per access request, 10 per user → 429 TOO_MANY_SESSIONS before anything is issued', async () => {
+    const ar = await approved();
+    await fakeRec({ accessRequestId: ar.id, principal: 'alice' });
+    await fakeRec({ accessRequestId: ar.id, principal: 'bob' });
+    ssh.reset();
+    // A different principal is not a reuse; the request already has two.
+    const third = await openFiles({ requestId: ar.id, principal: 'carol' });
+    expect(third.status).toBe(429);
+    expect(third.body.error.code).toBe('TOO_MANY_SESSIONS');
+    expect(ssh.events).toHaveLength(0);
+
+    for (let i = 0; i < 8; i += 1) await fakeRec();
+    expect(hub.list(user.id, org.id, { kind: 'files' })).toHaveLength(10);
+    const other = await approved();
+    const res = await openFiles({ requestId: other.id });
+    expect(res.status).toBe(429);
+    expect(res.body.error).toMatchObject({ code: 'TOO_MANY_SESSIONS' });
+    expect(ssh.events).toHaveLength(0);
+    expect(await sessionsForAr(other)).toBe(0);
+    // Quick Connect counts too.
+    const qc = await openFiles({ ticket: 'x'.repeat(43) });
+    expect(qc.status).toBe(429);
+    await hub.endAllForUser(user.id, org.id, 'closed');
+    expect((await openFiles({ requestId: other.id })).status).toBe(201);
+    await hub.endAllForUser(user.id, org.id, 'closed');
+  });
+
+  live('principal is validated up front (login-name pattern)', async () => {
+    const ar = await approved();
+    for (const bad of ['Root', 'a b', '-x', 'x'.repeat(33), '../etc']) {
+      const res = await openFiles({ requestId: ar.id, principal: bad });
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe('VALIDATION_ERROR');
+    }
+  });
+});

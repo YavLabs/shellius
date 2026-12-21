@@ -175,7 +175,17 @@ async function resolveQuickConnect({ userId, orgId, ticket }) {
   };
 }
 
-async function resolveAccessRequest({ purpose, userId, orgId, role, permissions, scope, requestId, principalOverride }) {
+/**
+ * Every check on an access-request connect that comes before a credential is
+ * used or issued: requester only, SSH, APPROVED, unexpired, files-only
+ * (narrowed by the current policy) refused for terminals, server in the
+ * caller's customer scope. Files sessions also run this alone before handing
+ * back an already-open session for the same request (filesSessionService).
+ *
+ * @returns {Promise<{ accessRequest: object, fullServer: object, accessType: 'SHELL'|'FILES_ONLY' }>}
+ * @throws {ConnectError}
+ */
+export async function checkAccessRequest({ purpose = 'terminal', userId, orgId, permissions, scope, requestId }) {
   let accessRequest;
   try {
     accessRequest = await accessRequestService.getById({ requestId, orgId, callerId: userId, callerPermissions: permissions });
@@ -229,6 +239,11 @@ async function resolveAccessRequest({ purpose, userId, orgId, role, permissions,
   if (!fullServer || !inScopeServer(scope, fullServer)) {
     throw fail('Server not found', 1008, 404, 'SERVER_NOT_FOUND');
   }
+  return { accessRequest, fullServer, accessType };
+}
+
+async function resolveAccessRequest({ purpose, userId, orgId, role, permissions, scope, requestId, principalOverride }) {
+  const { accessRequest, fullServer, accessType } = await checkAccessRequest({ purpose, userId, orgId, permissions, scope, requestId });
 
   const common = {
     orgId,
@@ -448,6 +463,7 @@ export default {
   ConnectError,
   inScopeServer,
   loadLiveCaller,
+  checkAccessRequest,
   resolveTarget,
   verifyHostKey,
   humanizeConnectError,
