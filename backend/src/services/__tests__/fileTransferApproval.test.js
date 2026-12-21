@@ -76,8 +76,18 @@ describe('settings.fileTransfer normalization', () => {
       defaultMode: 'DOWNLOAD_ONLY',
       quickConnectMode: 'DOWNLOAD_ONLY',
       zipMaxFiles: 50000,
+      filesIdleMinutes: 30,
     });
     expect(fileTransferSettingsFromSettings({})).toEqual({ ...FILE_TRANSFER_DEFAULTS });
+  });
+
+  test('filesIdleMinutes defaults to 30 and is clamped to 5 – 480 (2.2.0 Files page)', () => {
+    const idle = (v) => fileTransferSettingsFromSettings({ fileTransfer: { filesIdleMinutes: v } }).filesIdleMinutes;
+    expect(idle(undefined)).toBe(30);
+    expect(idle(1)).toBe(5);
+    expect(idle(10000)).toBe(480);
+    expect(idle(45)).toBe(45);
+    expect(idle('nope')).toBe(30);
   });
 
   test('chunkBytes is clamped to 1 MiB – 90 MiB', () => {

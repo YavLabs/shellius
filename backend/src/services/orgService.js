@@ -266,7 +266,13 @@ export const FILE_TRANSFER_DEFAULTS = Object.freeze({
   defaultMode: 'DOWNLOAD_ONLY',
   quickConnectMode: 'DOWNLOAD_ONLY',
   zipMaxFiles: 50000,
+  // Files page sessions (2.2.0) end after this many minutes with no file
+  // activity (any file API call or the page's keep-alive resets it).
+  filesIdleMinutes: 30,
 });
+
+export const FILES_IDLE_MINUTES_MIN = 5;
+export const FILES_IDLE_MINUTES_MAX = 480;
 
 // Chunks must stay well under Cloudflare's 100 MB request-body cap, and a
 // tiny chunk size would turn one upload into tens of thousands of requests.
@@ -297,10 +303,11 @@ export function fileTransferSettingsFromSettings(settings) {
     defaultMode: FILE_TRANSFER_SETTING_MODES.includes(raw.defaultMode) ? raw.defaultMode : d.defaultMode,
     quickConnectMode: FILE_TRANSFER_SETTING_MODES.includes(raw.quickConnectMode) ? raw.quickConnectMode : d.quickConnectMode,
     zipMaxFiles: clampInt(raw.zipMaxFiles, 1, 10_000_000, d.zipMaxFiles),
+    filesIdleMinutes: clampInt(raw.filesIdleMinutes ?? d.filesIdleMinutes, FILES_IDLE_MINUTES_MIN, FILES_IDLE_MINUTES_MAX, d.filesIdleMinutes),
   };
 }
 
-/** @returns {Promise<{enabled:boolean,maxBytes:number,chunkBytes:number,defaultMode:string,quickConnectMode:string,zipMaxFiles:number}>} */
+/** @returns {Promise<{enabled:boolean,maxBytes:number,chunkBytes:number,defaultMode:string,quickConnectMode:string,zipMaxFiles:number,filesIdleMinutes:number}>} */
 export async function getFileTransferSettings(orgId) {
   const org = await prisma.organization.findUnique({ where: { id: orgId }, select: { settings: true } });
   if (!org) throw new ApiError(404, 'Organization not found');

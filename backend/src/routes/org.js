@@ -94,6 +94,8 @@ const updateFileTransferSettingsSchema = Joi.object({
   defaultMode: Joi.string().valid(...orgService.FILE_TRANSFER_SETTING_MODES),
   quickConnectMode: Joi.string().valid(...orgService.FILE_TRANSFER_SETTING_MODES),
   zipMaxFiles: Joi.number().integer().min(1).max(10_000_000),
+  // Clamped to 5-480 by the service, like chunkBytes.
+  filesIdleMinutes: Joi.number().integer().min(1).max(100_000),
 }).min(1);
 
 // GET /api/org/file-transfer-settings — any authenticated user: the Files
