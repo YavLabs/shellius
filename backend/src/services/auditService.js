@@ -88,6 +88,11 @@ export const ACTIONS = {
     rename: 'session.rename',
     close: 'session.close',
   },
+  // Files page sessions (2.2.0): SSH + SFTP channel, no shell.
+  files_session: {
+    open: 'files_session.open',
+    close: 'files_session.close',
+  },
   ca: {
     generate: 'ca.generate',
     rotate: 'ca.rotate',

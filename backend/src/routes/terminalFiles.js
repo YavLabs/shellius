@@ -80,10 +80,18 @@ router.get(
 
 // ── Changes (FULL only — enforced in the service) ─────────────────────────
 
+// `{ path, parents? }` or, for folder uploads, `{ paths: [...], parents? }`
+// (max 500). parents = mkdir -p: existing folders are not an error.
 router.post(
   '/sessions/:id/files/mkdir',
   mutateLimiter,
-  validate(Joi.object({ path: pathString.required() })),
+  validate(
+    Joi.object({
+      path: pathString,
+      paths: Joi.array().items(pathString.required()).min(1).max(sftpService.MAX_MKDIR_PATHS),
+      parents: Joi.boolean().default(false),
+    }).xor('path', 'paths')
+  ),
   asyncHandler(async (req, res) => {
     ok(res, await sftpService.mkdir(req.params.id, owner(req), req.body));
   })
@@ -98,12 +106,42 @@ router.post(
   })
 );
 
+// Move several items into a folder (drag and drop on the Files page).
+router.post(
+  '/sessions/:id/files/move',
+  mutateLimiter,
+  validate(
+    Joi.object({
+      paths: Joi.array().items(pathString.required()).min(1).max(sftpService.MAX_BATCH_ITEMS).required(),
+      to: pathString.required(),
+      overwrite: Joi.boolean().default(false),
+    })
+  ),
+  asyncHandler(async (req, res) => {
+    ok(res, await sftpService.move(req.params.id, owner(req), req.body));
+  })
+);
+
+// `?path=` (one item, `{ path }`) or a JSON body `{ paths: [...], recursive? }`
+// (`{ deleted, failed }`). recursive removes non-empty folders.
+const deleteQuery = Joi.object({ path: pathString, recursive: Joi.boolean().default(false) });
+const deleteBody = Joi.object({
+  paths: Joi.array().items(pathString.required()).min(1).max(sftpService.MAX_BATCH_ITEMS).required(),
+  recursive: Joi.boolean().default(false),
+});
+
 router.delete(
   '/sessions/:id/files',
   mutateLimiter,
-  validate(Joi.object({ path: pathString.required() }), 'query'),
+  validate(deleteQuery, 'query'),
   asyncHandler(async (req, res) => {
-    ok(res, await sftpService.remove(req.params.id, owner(req), { path: req.validQuery.path }));
+    if (req.validQuery.path !== undefined) {
+      ok(res, await sftpService.remove(req.params.id, owner(req), { path: req.validQuery.path, recursive: req.validQuery.recursive }));
+      return;
+    }
+    const { error, value } = deleteBody.validate(req.body || {}, { abortEarly: false, stripUnknown: true });
+    if (error) throw new ApiError(400, error.details.map((d) => d.message).join(', '));
+    ok(res, await sftpService.removeMany(req.params.id, owner(req), value));
   })
 );
 
@@ -183,7 +221,14 @@ router.delete(
 router.post(
   '/sessions/:id/files/download-ticket',
   ticketLimiter,
-  validate(Joi.object({ path: pathString.required(), kind: Joi.string().valid('file', 'zip').default('file') })),
+  validate(
+    Joi.object({
+      path: pathString,
+      // Several selected items of one folder as one zip (2.2.0).
+      paths: Joi.array().items(pathString.required()).min(1).max(sftpService.MAX_ZIP_ITEMS),
+      kind: Joi.string().valid('file', 'zip').default('file'),
+    }).xor('path', 'paths') // `paths` needs kind "zip" (checked by the service)
+  ),
   asyncHandler(async (req, res) => {
     ok(res, await sftpService.createDownloadTicket(req.params.id, owner(req), req.body));
   })

@@ -34,8 +34,11 @@ you have more than one.
 If you have no approved SSH access to the host, shellius offers to request
 it (the same form as the TUI), or requests it straight away with --reason.
 
+Files-only access (SFTP, no shell) works here as well as full access.
+
 Flags:
   --upload            ask for upload in the web Files panel on a new request
+  --files-only        make a new request files only (SFTP, no shell)
   --reason TEXT       request access without the form (min 10 characters)
   --duration DUR      length of a new request, e.g. 30m, 2h (default 1h, max 168h)
   -h, --help          show this help
@@ -56,9 +59,13 @@ always local.
 If you have no approved SSH access to the host, shellius offers to request
 it (the same form as the TUI), or requests it straight away with --reason.
 
+Files-only access (SFTP, no shell) works too: scp then runs in SFTP mode
+(-s, OpenSSH 8.7 or later).
+
 Flags:
   -r                  copy directories recursively
   --upload            ask for upload in the web Files panel on a new request
+  --files-only        make a new request files only (SFTP, no shell)
   --reason TEXT       request access without the form (min 10 characters)
   --duration DUR      length of a new request, e.g. 30m, 2h (default 1h, max 168h)
   -h, --help          show this help
@@ -70,9 +77,10 @@ Examples:
 `
 
 type commonFlags struct {
-	upload   bool
-	reason   string
-	duration time.Duration
+	upload    bool
+	filesOnly bool
+	reason    string
+	duration  time.Duration
 }
 
 func newFlagSet(name, usage string, stderr io.Writer, cf *commonFlags) *flag.FlagSet {
@@ -80,6 +88,7 @@ func newFlagSet(name, usage string, stderr io.Writer, cf *commonFlags) *flag.Fla
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprint(stderr, usage) }
 	fs.BoolVar(&cf.upload, "upload", false, "")
+	fs.BoolVar(&cf.filesOnly, "files-only", false, "")
 	fs.StringVar(&cf.reason, "reason", "", "")
 	fs.DurationVar(&cf.duration, "duration", 0, "")
 	return fs
@@ -106,6 +115,7 @@ func RunSFTP(cfg *config.Config, args []string) int {
 		HostQuery: hostQuery,
 		User:      user,
 		Upload:    cf.upload,
+		FilesOnly: cf.filesOnly,
 		Reason:    cf.reason,
 		Duration:  cf.duration,
 	}, func(g Grant, keyPath, certPath string) *exec.Cmd {
@@ -144,11 +154,14 @@ func RunSCP(cfg *config.Config, args []string) int {
 		HostQuery: remote.Host,
 		User:      remote.User,
 		Upload:    cf.upload,
+		FilesOnly: cf.filesOnly,
 		Reason:    cf.reason,
 		Duration:  cf.duration,
 	}, func(g Grant, keyPath, certPath string) *exec.Cmd {
 		src, dst := SCPOperandStrings(from, to, g.Target)
-		return sshpkg.BuildSCPCommand(g.Target, keyPath, certPath, recursive, src, dst)
+		// A files-only certificate forces internal-sftp, so the legacy scp
+		// protocol (which runs `scp -t` on the target) can't work: SFTP mode.
+		return sshpkg.BuildSCPCommandMode(g.Target, keyPath, certPath, recursive, g.Creds.IsFilesOnly(), src, dst)
 	})
 }
 

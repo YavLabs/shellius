@@ -761,6 +761,11 @@ enum FileTransferPolicy {
 }
 
 // Effective mode of one approved access request / live session.
+enum AccessType {
+  SHELL
+  FILES_ONLY
+}
+
 enum FileTransferMode {
   NONE
   DOWNLOAD
@@ -790,6 +795,8 @@ model AccessPolicy {
   // grants (docs/plans/2.2.0-file-transfer.md section E). Download-only
   // unless the policy says otherwise.
   fileTransfer       FileTransferPolicy @default(DOWNLOAD_ONLY) @map("file_transfer")
+  // Every request this policy matches is forced to AccessType FILES_ONLY.
+  filesOnly          Boolean      @default(false) @map("files_only")
   // Approver routing: when a request matched by this policy needs approval,
   // these define WHO may approve. Empty across all three = fall back to the
   // requester's manager (legacy behaviour). Any one resolved approver can act.
@@ -850,6 +857,10 @@ model AccessRequest {
   // the request (accessRequestService). Null while PENDING; null on an
   // APPROVED row means "approved before 2.2.0" and is read as DOWNLOAD.
   fileTransferMode   FileTransferMode?   @map("file_transfer_mode")
+  // SHELL = normal access; FILES_ONLY = certificates carry
+  // force-command=internal-sftp and no extensions, the web terminal refuses
+  // it, only Files sessions open (2.2.0, docs/plans/2.2.0-files-page.md).
+  accessType         AccessType          @default(SHELL) @map("access_type")
   createdAt          DateTime            @default(now()) @map("created_at")
   updatedAt          DateTime            @updatedAt @map("updated_at")
 
@@ -889,6 +900,7 @@ model AccessRequestApprover {
 enum SessionType {
   SSH
   RDP
+  SFTP // Files page session (2.2.0): SSH connection with an SFTP channel and no shell
 }
 
 enum SessionStatus {

@@ -123,7 +123,17 @@ func SFTPArgs(t Target, keyPath, certPath string) []string {
 // rewritten with RemoteSpec). A `--` separates options from operands so a
 // local file name that begins with "-" is not read as a flag.
 func SCPArgs(t Target, keyPath, certPath string, recursive bool, operands ...string) []string {
+	return SCPArgsMode(t, keyPath, certPath, recursive, false, operands...)
+}
+
+// SCPArgsMode is SCPArgs with forceSFTP: `-s` makes scp use the SFTP
+// protocol (OpenSSH 8.7+; the default from 9.0), which is all a files-only
+// certificate (force-command=internal-sftp) allows.
+func SCPArgsMode(t Target, keyPath, certPath string, recursive, forceSFTP bool, operands ...string) []string {
 	var args []string
+	if forceSFTP {
+		args = append(args, "-s")
+	}
 	if recursive {
 		args = append(args, "-r")
 	}
@@ -141,6 +151,11 @@ func BuildSFTPCommand(t Target, keyPath, certPath string) *exec.Cmd {
 // BuildSCPCommand returns an *exec.Cmd for scp.
 func BuildSCPCommand(t Target, keyPath, certPath string, recursive bool, operands ...string) *exec.Cmd {
 	return exec.Command("scp", SCPArgs(t, keyPath, certPath, recursive, operands...)...)
+}
+
+// BuildSCPCommandMode is BuildSCPCommand with forceSFTP (see SCPArgsMode).
+func BuildSCPCommandMode(t Target, keyPath, certPath string, recursive, forceSFTP bool, operands ...string) *exec.Cmd {
+	return exec.Command("scp", SCPArgsMode(t, keyPath, certPath, recursive, forceSFTP, operands...)...)
 }
 
 // LookTools reports, for each of ssh, sftp and scp, the resolved path or the

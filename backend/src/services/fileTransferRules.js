@@ -89,4 +89,44 @@ export function modeFromSetting(settingMode) {
   return effectiveMode(settingMode, { uploadRequested: false });
 }
 
-export default { effectiveMode, policyFileTransfer, modeForAccessRequest, modeFromSetting, FILE_TRANSFER_POLICIES, FILE_TRANSFER_MODES };
+// ---------------------------------------------------------------------------
+// "Files only" access (2.2.0, docs/plans/2.2.0-files-page.md)
+// ---------------------------------------------------------------------------
+
+export const ACCESS_TYPES = ['SHELL', 'FILES_ONLY'];
+
+/** Shown wherever a shell is refused for a files-only request (web terminal, CLI). */
+export const FILES_ONLY_MESSAGE = 'This access is files only — open it from Files';
+
+/**
+ * The one critical option a Shellius certificate may carry: sshd runs its
+ * built-in SFTP server for every session, whatever the client asks for, so
+ * native tools (sftp, scp, WinSCP) get files and nothing else. Signed with
+ * no extensions (no pty, port, agent or X11 forwarding, no user rc).
+ */
+export const FILES_ONLY_CRITICAL_OPTIONS = Object.freeze({ 'force-command': 'internal-sftp' });
+
+/**
+ * AccessType for a new request: what the requester asked for, forced to
+ * FILES_ONLY when the matched policy says so (a policy can only narrow).
+ */
+export function resolveAccessType(requested, { policyFilesOnly = false } = {}) {
+  if (policyFilesOnly) return 'FILES_ONLY';
+  return requested === 'FILES_ONLY' ? 'FILES_ONLY' : 'SHELL';
+}
+
+export const isFilesOnly = (accessRequest) => accessRequest?.accessType === 'FILES_ONLY';
+
+export default {
+  effectiveMode,
+  policyFileTransfer,
+  modeForAccessRequest,
+  modeFromSetting,
+  resolveAccessType,
+  isFilesOnly,
+  FILE_TRANSFER_POLICIES,
+  FILE_TRANSFER_MODES,
+  ACCESS_TYPES,
+  FILES_ONLY_MESSAGE,
+  FILES_ONLY_CRITICAL_OPTIONS,
+};

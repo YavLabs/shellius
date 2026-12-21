@@ -83,6 +83,9 @@ const submitSchema = Joi.object({
   // "I need to upload files" (2.2.0) — only widens the Files panel when the
   // matched policy is UPLOAD_ON_REQUEST; see services/fileTransferRules.js.
   fileUploadRequested: Joi.boolean().default(false),
+  // "Files only" (2.2.0): SFTP and nothing else — the certificate carries
+  // force-command=internal-sftp. A policy with filesOnly forces it.
+  accessType: Joi.string().valid('SHELL', 'FILES_ONLY').default('SHELL'),
 });
 
 const listQuerySchema = Joi.object({
@@ -154,6 +157,7 @@ router.post(
       requestedPrincipal: req.body.requestedPrincipal,
       protocol: req.body.protocol,
       fileUploadRequested: req.body.fileUploadRequested,
+      accessType: req.body.accessType,
       callerRole: req.user.role,
       callerPermissions: req.user.permissions,
       scope: req.scope,

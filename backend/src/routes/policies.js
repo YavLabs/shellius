@@ -72,6 +72,8 @@ const policyBodySchema = Joi.object({
   allowKeyDownload: Joi.boolean().default(false),
   isBreakGlass: Joi.boolean().default(false),
   fileTransfer: Joi.string().valid(...FILE_TRANSFER),
+  // 2.2.0: every request this policy matches is "files only" (SFTP, no shell).
+  filesOnly: Joi.boolean().default(false),
   approverGroupId: Joi.string().allow(null, ''),
   approverRoles: Joi.array().items(Joi.string().max(100)).default([]),
   approverUserIds: Joi.array().items(Joi.string()).default([]),
@@ -96,6 +98,7 @@ const policyUpdateSchema = Joi.object({
   allowKeyDownload: Joi.boolean(),
   isBreakGlass: Joi.boolean(),
   fileTransfer: Joi.string().valid(...FILE_TRANSFER),
+  filesOnly: Joi.boolean(),
   approverGroupId: Joi.string().allow(null, ''),
   approverRoles: Joi.array().items(Joi.string().max(100)),
   approverUserIds: Joi.array().items(Joi.string()),

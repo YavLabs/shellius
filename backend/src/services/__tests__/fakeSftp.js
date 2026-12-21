@@ -75,7 +75,14 @@ export class FakeSftp extends EventEmitter {
   }
 
   realpath(p, cb) {
-    this._do('realpath', cb, async () => (p === '.' ? this.home : path.posix.normalize(p)));
+    // Like OpenSSH: links resolved (inside the fake root).
+    this._do('realpath', cb, async () => {
+      if (p === '.') return this.home;
+      const real = await fsp.realpath(this.local(p)).catch(() => null);
+      const root = await fsp.realpath(this.root);
+      if (real && (real === root || real.startsWith(`${root}/`))) return real.slice(root.length) || '/';
+      return path.posix.normalize(p);
+    });
   }
 
   lstat(p, cb) {

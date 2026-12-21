@@ -47,7 +47,7 @@ const SESSION_INCLUDE = {
  * @param {string|null} [params.serverId]  - null for Quick Connect to an unsaved host
  * @param {string}  [params.certificateId]
  * @param {string}  [params.accessRequestId]
- * @param {'SSH'|'RDP'} params.sessionType
+ * @param {'SSH'|'RDP'|'SFTP'} params.sessionType
  * @param {'certificate'|'credential'|'quick_connect'} [params.authMethod='certificate']
  * @param {string}  [params.targetHost]
  * @param {number}  [params.targetPort]
@@ -74,8 +74,8 @@ export async function create({
 }) {
   if (!orgId) throw new ApiError(400, 'orgId is required');
   if (!userId) throw new ApiError(400, 'userId is required');
-  if (!sessionType || !['SSH', 'RDP'].includes(sessionType)) {
-    throw new ApiError(400, "sessionType must be 'SSH' or 'RDP'");
+  if (!sessionType || !['SSH', 'RDP', 'SFTP'].includes(sessionType)) {
+    throw new ApiError(400, "sessionType must be 'SSH', 'RDP' or 'SFTP'");
   }
 
   const session = await prisma.session.create({

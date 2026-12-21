@@ -46,6 +46,8 @@ type Options struct {
 	User string
 	// Upload sets fileUploadRequested on a new request.
 	Upload bool
+	// FilesOnly asks for files-only (SFTP-only) access on a new request.
+	FilesOnly bool
 	// Reason, when set, submits a new request without the interactive form.
 	Reason string
 	// Duration of a new request; 0 = one hour.
@@ -184,14 +186,14 @@ func obtain(ctx context.Context, c API, host api.Host, opts Options, p Prompter)
 		return requestAndWait(ctx, c, host, opts, durationSec, p)
 	}
 	if !p.Interactive() {
-		return "", fmt.Errorf("%w to %s. Request it with --reason \"why you need it\" (and optionally --duration, --upload), or in the Shellius web app", ErrNoAccess, label(host))
+		return "", fmt.Errorf("%w to %s. Request it with --reason \"why you need it\" (and optionally --duration, --upload, --files-only), or in the Shellius web app", ErrNoAccess, label(host))
 	}
 
 	p.Infof("You have no active SSH access to %s.", label(host))
 	if !p.Confirm("Request access now?") {
 		return "", fmt.Errorf("%w to %s", ErrNoAccess, label(host))
 	}
-	prefill := tui.RequestPrefill{Principal: opts.User, Upload: opts.Upload, SSHOnly: true}
+	prefill := tui.RequestPrefill{Principal: opts.User, Upload: opts.Upload, FilesOnly: opts.FilesOnly, SSHOnly: true}
 	if opts.Duration > 0 {
 		prefill.DurationSec = durationSec
 	}
@@ -251,6 +253,7 @@ func requestAndWait(ctx context.Context, c API, host api.Host, opts Options, dur
 		Principal:           principal,
 		Protocol:            "SSH",
 		FileUploadRequested: upload,
+		FilesOnly:           opts.FilesOnly,
 	})
 	if err != nil {
 		return "", fmt.Errorf("request access: %s", tui.ErrorText(err))

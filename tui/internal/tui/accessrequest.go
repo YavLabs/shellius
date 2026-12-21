@@ -111,6 +111,8 @@ type AccessRequestModel struct {
 	sshOnly bool
 	// prefillPrincipal is a principal named on the command line.
 	prefillPrincipal string
+	// filesOnly (--files-only) submits accessType FILES_ONLY.
+	filesOnly bool
 
 	spinner  spinner.Model
 	request  api.AccessRequest
@@ -171,6 +173,8 @@ type RequestPrefill struct {
 	DurationSec int
 	Principal   string
 	Upload      bool
+	// FilesOnly makes the new request files only (accessType FILES_ONLY).
+	FilesOnly bool
 	// SSHOnly pins the protocol to SSH (file transfer).
 	SSHOnly bool
 }
@@ -196,6 +200,7 @@ func (m AccessRequestModel) WithPrefill(p RequestPrefill) AccessRequestModel {
 		m.inputs[arFieldPrincipal].SetValue(p.Principal)
 	}
 	m.uploadRequested = p.Upload
+	m.filesOnly = p.FilesOnly
 	if p.SSHOnly {
 		m.sshOnly = true
 		m.protocolSSH = true
@@ -506,6 +511,7 @@ func (m AccessRequestModel) validateAndSubmit() tea.Cmd {
 	client := m.client
 	host := m.host
 	upload := m.uploadRequested && protocol == "SSH"
+	filesOnly := m.filesOnly && protocol == "SSH"
 	return func() tea.Msg {
 		req, err := client.SubmitAccessRequestWithOptions(api.SubmitRequest{
 			ServerID:            host.ID,
@@ -514,6 +520,7 @@ func (m AccessRequestModel) validateAndSubmit() tea.Cmd {
 			Principal:           principalVal,
 			Protocol:            protocol,
 			FileUploadRequested: upload,
+			FilesOnly:           filesOnly,
 		})
 		if err != nil {
 			return arErrMsg{err: err}
