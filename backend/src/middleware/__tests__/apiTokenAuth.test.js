@@ -12,7 +12,10 @@
  */
 
 import prisma from '../../config/db.js';
-import apiTokenAuth, { isForbiddenPath, effectivePermissions, FORBIDDEN_PREFIXES } from '../apiTokenAuth.js';
+import express from 'express';
+import request from 'supertest';
+import apiTokenAuth, { isForbiddenPath, effectivePermissions, FORBIDDEN_PREFIXES, normalizeApiPath, denyApiTokens } from '../apiTokenAuth.js';
+import errorHandler from '../errorHandler.js';
 import bearerAuth from '../auth.js';
 import { generateApiToken, hashApiToken, looksLikeApiToken, kindOfToken } from '../../utils/apiToken.js';
 import { NON_DELEGABLE_PERMISSIONS } from '../../config/permissions.js';
@@ -76,6 +79,82 @@ describe('forbidden paths', () => {
   test('a prefix match does not leak into a similarly-named path', () => {
     // /api/authorizations is not /api/auth
     expect(isForbiddenPath({ method: 'GET', originalUrl: '/api/authorizations' })).toBe(false);
+  });
+});
+
+describe('forbidden paths cannot be dodged by spelling (Express routes case-insensitively)', () => {
+  const sneaky = [
+    '/api/Terminal/sessions/x/files',
+    '/api/TERMINAL/ws-ticket',
+    '/api//terminal/sessions/x/files',
+    '//api/terminal/sessions/x/files',
+    '/api/terminal%2Fsessions/x/files',
+    '/api/%74erminal/ws-ticket',
+    '/api/terminal%252Fws-ticket',
+    '/api/./terminal/ws-ticket',
+    '/api/servers/../terminal/ws-ticket',
+    '/api/terminal/',
+    '/API/TOKENS',
+    '/api/Vault/items',
+    '/api/MFA/totp',
+    '/api/Auth/login',
+    '/api/Settings/Mfa',
+    '/api/terminal\\sessions',
+  ];
+  test.each(sneaky)('%s is forbidden', (url) => {
+    expect(isForbiddenPath({ method: 'GET', originalUrl: url })).toBe(true);
+    expect(isForbiddenPath({ method: 'GET', originalUrl: `${url}?x=1` })).toBe(true);
+  });
+
+  test('whoami stays reachable in any spelling, ordinary paths stay ordinary', () => {
+    expect(isForbiddenPath({ method: 'GET', originalUrl: '/api/Auth/Me' })).toBe(false);
+    expect(isForbiddenPath({ method: 'GET', originalUrl: '/api/auth/me/' })).toBe(false);
+    expect(isForbiddenPath({ method: 'GET', originalUrl: '/api/Servers' })).toBe(false);
+    expect(isForbiddenPath({ method: 'GET', originalUrl: '/api/terminals' })).toBe(false);
+    expect(isForbiddenPath({ method: 'GET', originalUrl: '/api/servers/%zz' })).toBe(false);
+  });
+
+  test('normalizeApiPath', () => {
+    expect(normalizeApiPath('/API//Terminal/./x/../y/')).toBe('/api/terminal/y');
+    expect(normalizeApiPath('')).toBe('/');
+  });
+
+  // The real middleware behind a real Express app whose router matches the
+  // same way the production terminal router does.
+  test('over HTTP: a token never reaches a terminal route, whatever the spelling', async () => {
+    const app = express();
+    const reached = [];
+    const terminal = express.Router();
+    terminal.use(apiTokenAuth, denyApiTokens);
+    terminal.all('*', (req, res) => {
+      reached.push(req.originalUrl);
+      res.json({ success: true });
+    });
+    app.use('/api/terminal', terminal);
+    app.use(errorHandler);
+    const token = generateApiToken('personal').token;
+    for (const url of [
+      '/api/terminal/sessions/x/files',
+      '/api/Terminal/sessions/x/files',
+      '/api/TERMINAL/ws-ticket',
+      '/api/terminal//sessions/x/files',
+      '/api/Terminal/sessions/x/files/download-ticket',
+    ]) {
+      const res = await request(app).get(url).set('Authorization', `Bearer ${token}`);
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('TOKEN_NOT_ALLOWED_HERE');
+    }
+    expect(reached).toEqual([]);
+  });
+
+  test('denyApiTokens refuses a token-authenticated request even if the path check was passed', async () => {
+    const err = await new Promise((resolve) =>
+      denyApiTokens({ auth: { type: 'api_token' }, user: { isToken: true } }, {}, (e) => resolve(e || null))
+    );
+    expect(err.statusCode).toBe(403);
+    expect(err.details?.code || err.code).toBe('TOKEN_NOT_ALLOWED_HERE');
+    const ok = await new Promise((resolve) => denyApiTokens({ user: { userId: 'u' } }, {}, (e) => resolve(e || null)));
+    expect(ok).toBeNull();
   });
 });
 

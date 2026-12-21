@@ -24,6 +24,16 @@
  *     the database and NEVER logged.
  *   - Output/replay buffers are plain session transcript (same content the
  *     recording already captures) — not treated as secret.
+ *
+ * Kinds (2.2.0, docs/plans/2.2.0-files-page.md): every record is either a
+ * `terminal` (shell stream, sockets, recording, detach TTL) or a `files`
+ * session (the Files page: an SSH connection whose only use is its SFTP
+ * channel — no stream, no sockets, no recording). Files sessions end after
+ * `filesIdleMinutes` without file activity (`touch`, called by every file API
+ * call and the page's keep-alive), and like terminals on access-request
+ * expiry/revocation, user revocation, admin terminate and shutdown. Terminal
+ * operations (attach, rename, duplicate, the terminal list/close) only ever
+ * see terminals; files operations only files — the other kind is "not found".
  */
 
 import logger from '../utils/logger.js';
@@ -41,11 +51,75 @@ const AR_CHECK_INTERVAL_MS = 30000; // 30s
 // close, detach timeout, access-request expiry, graceful shutdown) is ENDED.
 const TERMINATED_REASONS = new Set(['terminated', 'error']);
 
+export const KINDS = ['terminal', 'files'];
+const DEFAULT_FILES_IDLE_MINUTES = 30;
+
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
 
 const sessions = new Map(); // sessionId -> hub record
+
+// Called at the start of end(), while the ssh2 client is still open, so a
+// feature that hangs extra channels off the connection (sftpService: the
+// SFTP channel, in-flight uploads' part files) can clean up over it first.
+// Registered by the feature module rather than imported here, so the hub
+// does not depend on what is built on top of it.
+const endHooks = new Set();
+const END_HOOK_TIMEOUT_MS = 5000;
+
+/**
+ * Register `fn(rec, reason)` to run when any session ends. Best effort: a
+ * hook that throws or takes longer than END_HOOK_TIMEOUT_MS never delays or
+ * blocks ending the session.
+ * @returns {() => void} unregister
+ */
+export function onEnd(fn) {
+  endHooks.add(fn);
+  return () => endHooks.delete(fn);
+}
+
+// "Is this session busy?" probes (sftpService: a transfer is running). A
+// files session is never ended for idleness while one says yes — a long
+// download makes no API calls while it streams.
+const busyProbes = new Set();
+
+/** Register `fn(rec) => boolean`. @returns {() => void} unregister */
+export function onBusyCheck(fn) {
+  busyProbes.add(fn);
+  return () => busyProbes.delete(fn);
+}
+
+function isBusy(rec) {
+  for (const fn of busyProbes) {
+    try {
+      if (fn(rec)) return true;
+    } catch {
+      /* a broken probe never keeps a session alive */
+    }
+  }
+  return false;
+}
+
+async function runEndHooks(rec, reason) {
+  if (endHooks.size === 0) return;
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(resolve, END_HOOK_TIMEOUT_MS);
+    timer.unref?.();
+  });
+  const all = Promise.all(
+    [...endHooks].map(async (fn) => {
+      try {
+        await fn(rec, reason);
+      } catch (err) {
+        logger.warn('terminalHub: end hook failed', { sessionId: rec.id, error: err.message });
+      }
+    })
+  );
+  await Promise.race([all, timeout]);
+  clearTimeout(timer);
+}
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -61,12 +135,20 @@ export class HubError extends Error {
   }
 }
 
-function requireOwned(sessionId, userId, orgId) {
+/**
+ * @param {string} sessionId
+ * @param {string} userId
+ * @param {string} orgId
+ * @param {{kind?: 'terminal'|'files'}} [opts] - when given, a session of the
+ *   other kind is "not found" (kind isolation)
+ */
+export function requireOwned(sessionId, userId, orgId, { kind } = {}) {
   const rec = sessions.get(sessionId);
   if (!rec || rec.ended) throw new HubError('SESSION_NOT_FOUND', 4404, 'Session not found');
   if (rec.userId !== userId || rec.orgId !== orgId) {
     throw new HubError('SESSION_FORBIDDEN', 4403, 'You do not have access to this session');
   }
+  if (kind && rec.kind !== kind) throw new HubError('SESSION_NOT_FOUND', 4404, 'Session not found');
   return rec;
 }
 
@@ -152,23 +234,26 @@ function fanoutRaw(rec, chunk) {
 function wireStream(rec) {
   const { stream, client, id } = rec;
 
-  const onData = (chunk) => {
-    rec.lastActivityAt = new Date();
-    rec.buffer.push(chunk);
-    if (rec.recordingWriter) rec.recordingWriter.write(chunk);
-    fanoutRaw(rec, chunk);
-  };
+  // Files sessions have no shell stream: only the connection is watched.
+  if (stream) {
+    const onData = (chunk) => {
+      rec.lastActivityAt = new Date();
+      rec.buffer.push(chunk);
+      if (rec.recordingWriter) rec.recordingWriter.write(chunk);
+      fanoutRaw(rec, chunk);
+    };
 
-  stream.on('data', onData);
-  stream.stderr?.on('data', onData);
+    stream.on('data', onData);
+    stream.stderr?.on('data', onData);
 
-  stream.on('close', () => {
-    end(id, 'exit').catch((err) => logger.warn('terminalHub: end(exit) failed', { sessionId: id, error: err.message }));
-  });
-  stream.on('error', (err) => {
-    logger.warn('terminalHub: ssh2 stream error', { sessionId: id, error: err.message });
-    end(id, 'error').catch(() => {});
-  });
+    stream.on('close', () => {
+      end(id, 'exit').catch((err) => logger.warn('terminalHub: end(exit) failed', { sessionId: id, error: err.message }));
+    });
+    stream.on('error', (err) => {
+      logger.warn('terminalHub: ssh2 stream error', { sessionId: id, error: err.message });
+      end(id, 'error').catch(() => {});
+    });
+  }
 
   client.on('error', (err) => {
     logger.warn('terminalHub: ssh2 client error', { sessionId: id, error: err.message });
@@ -184,18 +269,31 @@ function wireStream(rec) {
 // Public shape (safe to return over the REST API)
 // ---------------------------------------------------------------------------
 
+function earliest(...dates) {
+  let out = null;
+  for (const d of dates) if (d && (!out || d < out)) out = d;
+  return out;
+}
+
+function idleDeadline(rec) {
+  if (rec.kind !== 'files' || !rec.idleMs) return null;
+  return new Date(rec.lastActivityAt.getTime() + rec.idleMs);
+}
+
 function toPublicShape(rec) {
   const detachDeadline = rec.detachedAt
     ? new Date(rec.detachedAt.getTime() + DETACH_TTL_SECONDS * 1000)
     : null;
   const arDeadline = rec.accessRequestExpiresAt || null;
+  const idleEndsAt = idleDeadline(rec);
 
-  let endsAt = null;
-  if (detachDeadline && arDeadline) endsAt = detachDeadline < arDeadline ? detachDeadline : arDeadline;
-  else endsAt = detachDeadline || arDeadline || null;
+  // Terminals: detach TTL or access expiry. Files: idle timeout or access expiry.
+  const endsAt = rec.kind === 'files' ? earliest(idleEndsAt, arDeadline) : earliest(detachDeadline, arDeadline);
 
   return {
     id: rec.id,
+    kind: rec.kind,
+    accessType: rec.accessType,
     label: rec.meta.label || null,
     host: rec.meta.targetHost || null,
     port: rec.meta.targetPort || null,
@@ -204,12 +302,19 @@ function toPublicShape(rec) {
     server: rec.meta.server || null,
     accessRequestId: rec.meta.accessRequestId || null,
     attachedCount: rec.sockets.size,
-    state: rec.sockets.size > 0 ? 'attached' : 'detached',
+    state: rec.kind === 'files' ? 'open' : rec.sockets.size > 0 ? 'attached' : 'detached',
     startedAt: rec.startedAt,
     lastActivityAt: rec.lastActivityAt,
     detachedAt: rec.detachedAt,
     endsAt,
-    canDuplicate: !!rec.connectSpec,
+    // Files sessions only: when the idle timeout ends it unless there is
+    // file activity or a keep-alive first. Null for terminals.
+    idleEndsAt,
+    canDuplicate: rec.kind === 'terminal' && !!rec.connectSpec,
+    // Files panel mode + limits captured when the session was opened. The
+    // REST list overlays the org's live settings (kill switch, current
+    // limits) — see sftpService.decorateSessions.
+    fileTransfer: { mode: rec.fileTransfer.mode, maxBytes: rec.fileTransfer.maxBytes, chunkBytes: rec.fileTransfer.chunkBytes },
   };
 }
 
@@ -230,9 +335,17 @@ function toPublicShape(rec) {
  * @param {object} params.meta                - { targetHost, targetPort, targetUser, authMethod, serverId, accessRequestId, server, label }
  * @param {object|null} [params.connectSpec]   - { type:'quick_connect', host, port, username, auth, expectedHostKey } | { type:'access_request', requestId, principal }
  * @param {Date|null} [params.accessRequestExpiresAt]
+ * @param {{mode:'NONE'|'DOWNLOAD'|'FULL', maxBytes?:number, chunkBytes?:number}} [params.fileTransfer]
+ *   - effective Files-panel mode (fileTransferRules) and the org limits at open time
+ * @param {'terminal'|'files'} [params.kind='terminal'] - files: no stream/sockets/recording
+ * @param {'SHELL'|'FILES_ONLY'} [params.accessType='SHELL']
+ * @param {number} [params.idleMinutes] - files sessions: idle timeout (default 30)
  * @returns {object} public shape
  */
 export function create({
+  kind = 'terminal',
+  accessType = 'SHELL',
+  idleMinutes,
   id,
   orgId,
   userId,
@@ -244,39 +357,101 @@ export function create({
   meta,
   connectSpec,
   accessRequestExpiresAt,
+  fileTransfer,
 }) {
+  if (!KINDS.includes(kind)) throw new Error(`terminalHub.create: unknown kind ${kind}`);
+  const isFiles = kind === 'files';
   const rec = {
     id,
+    kind,
+    accessType: accessType === 'FILES_ONLY' ? 'FILES_ONLY' : 'SHELL',
     orgId,
     userId,
     client,
-    stream,
+    stream: isFiles ? null : stream,
     rows,
     cols,
     sockets: new Set(),
-    buffer: new RingBuffer(RING_BUFFER_MAX_BYTES),
-    recordingWriter: recordingWriter || null,
+    buffer: new RingBuffer(isFiles ? 0 : RING_BUFFER_MAX_BYTES),
+    recordingWriter: isFiles ? null : recordingWriter || null,
     meta: { ...meta },
     connectSpec: encodeConnectSpec(connectSpec),
     accessRequestExpiresAt: accessRequestExpiresAt || null,
+    // Absent → NONE: a caller that never thought about file transfer must
+    // not get a Files panel by accident.
+    fileTransfer: {
+      mode: ['NONE', 'DOWNLOAD', 'FULL'].includes(fileTransfer?.mode) ? fileTransfer.mode : 'NONE',
+      maxBytes: fileTransfer?.maxBytes ?? null,
+      chunkBytes: fileTransfer?.chunkBytes ?? null,
+    },
     ended: false,
     detachedAt: null,
     detachTimer: null,
+    idleMs: isFiles ? Math.max(1, Number(idleMinutes) || DEFAULT_FILES_IDLE_MINUTES) * 60 * 1000 : null,
+    idleTimer: null,
     startedAt: new Date(),
     lastActivityAt: new Date(),
   };
 
   sessions.set(id, rec);
   wireStream(rec);
+  if (isFiles) armIdleTimer(rec);
 
   logger.info('terminalHub: session created', {
     sessionId: id,
     orgId,
     userId,
     authMethod: meta?.authMethod,
+    kind,
   });
 
   return toPublicShape(rec);
+}
+
+// ---------------------------------------------------------------------------
+// Files sessions: idle timeout
+// ---------------------------------------------------------------------------
+
+function armIdleTimer(rec) {
+  if (rec.idleTimer) clearTimeout(rec.idleTimer);
+  if (rec.ended || !rec.idleMs) return;
+  const due = rec.lastActivityAt.getTime() + rec.idleMs - Date.now();
+  rec.idleTimer = setTimeout(() => {
+    rec.idleTimer = null;
+    if (rec.ended) return;
+    if (Date.now() < rec.lastActivityAt.getTime() + rec.idleMs) {
+      armIdleTimer(rec);
+      return;
+    }
+    // A transfer still streaming is activity, even though it makes no calls.
+    if (isBusy(rec)) {
+      rec.lastActivityAt = new Date();
+      armIdleTimer(rec);
+      return;
+    }
+    end(rec.id, 'idle').catch((err) => logger.warn('terminalHub: idle end failed', { sessionId: rec.id, error: err.message }));
+  }, Math.max(0, due));
+  rec.idleTimer.unref?.();
+}
+
+/**
+ * File activity on a session (any file API call, the Files page keep-alive):
+ * resets a files session's idle timer. Harmless on terminals.
+ */
+export function touch(sessionId) {
+  const rec = sessions.get(sessionId);
+  if (!rec || rec.ended) return null;
+  rec.lastActivityAt = new Date();
+  if (rec.kind === 'files') armIdleTimer(rec);
+  return rec;
+}
+
+/** Ownership-checked keep-alive for a files session. @returns {{endsAt, idleEndsAt}} */
+export function keepalive(sessionId, { userId, orgId }) {
+  const rec = requireOwned(sessionId, userId, orgId, { kind: 'files' });
+  touch(sessionId);
+  const shape = toPublicShape(rec);
+  return { endsAt: shape.endsAt, idleEndsAt: shape.idleEndsAt };
 }
 
 // ---------------------------------------------------------------------------
@@ -301,7 +476,8 @@ export function addSocket(sessionId, ws) {
 // ---------------------------------------------------------------------------
 
 export function attach(sessionId, ws, { userId, orgId }, { rows, cols } = {}) {
-  const rec = requireOwned(sessionId, userId, orgId);
+  // A files session has no terminal to attach to.
+  const rec = requireOwned(sessionId, userId, orgId, { kind: 'terminal' });
 
   if (rec.detachTimer) {
     clearTimeout(rec.detachTimer);
@@ -400,7 +576,7 @@ export function resize(sessionId, rows, cols) {
 
 /**
  * @param {string} sessionId
- * @param {'exit'|'closed'|'detached_timeout'|'expired'|'terminated'|'error'|'shutdown'} reason
+ * @param {'exit'|'closed'|'detached_timeout'|'idle'|'expired'|'terminated'|'error'|'shutdown'|'revoked'} reason
  * @param {object} [extraMetadata] - merged into Session.metadata (e.g. { terminatedBy })
  * @returns {Promise<object|null>} updated Session row, or null if the session was already gone
  */
@@ -411,6 +587,10 @@ export async function end(sessionId, reason, extraMetadata = {}) {
   if (rec.detachTimer) {
     clearTimeout(rec.detachTimer);
     rec.detachTimer = null;
+  }
+  if (rec.idleTimer) {
+    clearTimeout(rec.idleTimer);
+    rec.idleTimer = null;
   }
   sessions.delete(sessionId);
 
@@ -423,6 +603,9 @@ export async function end(sessionId, reason, extraMetadata = {}) {
     }
   }
   rec.sockets.clear();
+
+  // Before the client goes away: hooks may still need the SSH connection.
+  await runEndHooks(rec, reason);
 
   try {
     rec.stream?.close?.();
@@ -464,11 +647,21 @@ export async function end(sessionId, reason, extraMetadata = {}) {
 
   auditLog({
     orgId: rec.orgId,
-    actorId: rec.userId,
-    action: ACTIONS.session.end,
+    // An admin terminate is the admin's action; everything else the owner's.
+    actorId: rec.kind === 'files' && extraMetadata.terminatedBy ? extraMetadata.terminatedBy : rec.userId,
+    action: rec.kind === 'files' ? ACTIONS.files_session.close : ACTIONS.session.end,
     resourceType: 'Session',
     resourceId: sessionId,
-    metadata: { reason },
+    metadata:
+      rec.kind === 'files'
+        ? {
+            reason,
+            serverId: rec.meta.serverId || null,
+            accessRequestId: rec.meta.accessRequestId || null,
+            accessType: rec.accessType,
+            ...(extraMetadata.terminatedBy ? { terminatedBy: extraMetadata.terminatedBy } : {}),
+          }
+        : { reason },
   }).catch(() => {});
 
   // Drop the (possibly secret-bearing) connectSpec — never persisted.
@@ -493,8 +686,8 @@ function sendJsonToAll(rec, obj) {
 // closeOwned — ownership-checked wrapper for the REST "close" endpoint
 // ---------------------------------------------------------------------------
 
-export async function closeOwned(sessionId, { userId, orgId }) {
-  requireOwned(sessionId, userId, orgId);
+export async function closeOwned(sessionId, { userId, orgId }, { kind = 'terminal' } = {}) {
+  requireOwned(sessionId, userId, orgId, { kind });
   return end(sessionId, 'closed');
 }
 
@@ -503,7 +696,7 @@ export async function closeOwned(sessionId, { userId, orgId }) {
 // ---------------------------------------------------------------------------
 
 export function rename(sessionId, { userId, orgId }, label) {
-  const rec = requireOwned(sessionId, userId, orgId);
+  const rec = requireOwned(sessionId, userId, orgId, { kind: 'terminal' });
   rec.meta.label = String(label).slice(0, 60);
   return toPublicShape(rec);
 }
@@ -522,25 +715,43 @@ export function has(sessionId) {
   return !!rec && !rec.ended;
 }
 
-export function getPublic(sessionId, { userId, orgId }) {
-  const rec = requireOwned(sessionId, userId, orgId);
+export function getPublic(sessionId, { userId, orgId }, { kind } = {}) {
+  const rec = requireOwned(sessionId, userId, orgId, { kind });
   return toPublicShape(rec);
 }
 
 /** Decrypted connectSpec for "Duplicate" — internal use only, never serialize as-is. */
 export function getConnectSpec(sessionId, { userId, orgId }) {
-  const rec = requireOwned(sessionId, userId, orgId);
+  const rec = requireOwned(sessionId, userId, orgId, { kind: 'terminal' });
   return decodeConnectSpec(rec.connectSpec);
 }
 
-export function list(userId, orgId) {
+/**
+ * The caller's live sessions of one kind (default: terminals — the
+ * Terminals workspace never sees Files sessions, and vice versa).
+ */
+export function list(userId, orgId, { kind = 'terminal' } = {}) {
   const out = [];
   for (const rec of sessions.values()) {
     if (rec.ended) continue;
     if (rec.userId !== userId || rec.orgId !== orgId) continue;
+    if (rec.kind !== kind) continue;
     out.push(toPublicShape(rec));
   }
   out.sort((a, b) => new Date(b.startedAt) - new Date(a.startedAt));
+  return out;
+}
+
+/**
+ * The caller's live hub records of one kind — internal (services only, never
+ * serialized): Files session caps and reuse (filesSessionService).
+ */
+export function liveRecords(userId, orgId, { kind = 'terminal' } = {}) {
+  const out = [];
+  for (const rec of sessions.values()) {
+    if (rec.ended || rec.userId !== userId || rec.orgId !== orgId || rec.kind !== kind) continue;
+    out.push(rec);
+  }
   return out;
 }
 
@@ -652,8 +863,25 @@ export async function endAll(reason) {
   );
 }
 
+/**
+ * Write an asciinema marker event into the live recording, if one is open
+ * (file transfers show up as chapters in replay). No-op otherwise.
+ */
+export function recordMarker(sessionId, label) {
+  const rec = sessions.get(sessionId);
+  if (!rec || rec.ended || !rec.recordingWriter?.marker) return;
+  rec.recordingWriter.marker(label);
+}
+
 export default {
   HubError,
+  KINDS,
+  onEnd,
+  onBusyCheck,
+  touch,
+  keepalive,
+  requireOwned,
+  recordMarker,
   create,
   addSocket,
   attach,
@@ -669,6 +897,7 @@ export default {
   getConnectSpec,
   list,
   endAllForUser,
+  liveRecords,
   startExpiryWatcher,
   stopExpiryWatcher,
   endAll,

@@ -1,5 +1,6 @@
 import prisma from '../config/db.js';
 import ApiError from '../utils/ApiError.js';
+import { assertLoginNames } from '../utils/loginName.js';
 import logger from '../utils/logger.js';
 import { canBypassProdApproval } from './orgService.js';
 import { permissionsForUser } from './roleService.js';
@@ -298,6 +299,7 @@ export async function evaluate({ orgId, userId, serverId, requestedPrincipal, po
       maxTtl: savedPolicy.maxSessionDuration,
       policyId: savedPolicy.id,
       policyName: savedPolicy.name,
+      filesOnly: !!savedPolicy.filesOnly,
     };
   }
 
@@ -382,6 +384,8 @@ export async function evaluate({ orgId, userId, serverId, requestedPrincipal, po
     principals: bestPolicy.allowedPrincipals,
     maxTtl: bestPolicy.maxSessionDuration,
     policyId: bestPolicy.id,
+    // 2.2.0: the matched policy forces "files only" (SFTP, no shell).
+    filesOnly: !!bestPolicy.filesOnly,
     // Signals accessRequestService.submit() to audit/notify this immediate
     // approval as a role-bypass rather than a plain policy auto-approve.
     prodBypass: isProd && !requiresApproval,
@@ -414,7 +418,10 @@ export async function evaluate({ orgId, userId, serverId, requestedPrincipal, po
  * @param {string} params.orgId
  * @param {string} params.userId
  * @param {string[]} params.serverIds
- * @returns {Promise<Record<string, {allowed:boolean, requiresApproval:boolean, isProduction:boolean, reason:string, policyId:string|null}>>}
+ * @returns {Promise<Record<string, {allowed:boolean, requiresApproval:boolean, isProduction:boolean, reason:string, policyId:string|null, fileTransfer:string|null}>>}
+ *   `filesOnly` is the matched ALLOW policy's flag (false when none decided).
+ *   `fileTransfer` is the matched ALLOW policy's FileTransferPolicy, 'DISABLED'
+ *   under a DENY, and null when no policy decided it (org default applies).
  */
 export async function evaluateBulk({ orgId, userId, serverIds }) {
   if (!orgId) throw new ApiError(400, 'orgId is required');
@@ -457,6 +464,8 @@ export async function evaluateBulk({ orgId, userId, serverIds }) {
         isProduction: isProd,
         reason: `Denied by policy ${deny.name}`,
         policyId: deny.id,
+        fileTransfer: 'DISABLED',
+        filesOnly: false,
       };
       continue;
     }
@@ -468,6 +477,9 @@ export async function evaluateBulk({ orgId, userId, serverIds }) {
         isProduction: isProd,
         reason: isProd ? 'policy bypass (prod)' : 'policy bypass',
         policyId: null,
+        // No policy matched on purpose: the caller applies the org default.
+        fileTransfer: null,
+        filesOnly: false,
       };
       continue;
     }
@@ -481,6 +493,8 @@ export async function evaluateBulk({ orgId, userId, serverIds }) {
         isProduction: isProd,
         reason: 'No matching policy',
         policyId: null,
+        fileTransfer: null,
+        filesOnly: false,
       };
       continue;
     }
@@ -493,6 +507,8 @@ export async function evaluateBulk({ orgId, userId, serverIds }) {
       isProduction: isProd,
       reason: `Allowed by policy ${best.name}`,
       policyId: best.id,
+      fileTransfer: best.fileTransfer,
+      filesOnly: !!best.filesOnly,
     };
   }
 
@@ -781,6 +797,8 @@ export async function create(orgId, data, scope = UNSCOPED) {
     osProvisioning = {},
     allowKeyDownload = false,
     isBreakGlass = false,
+    fileTransfer,
+    filesOnly = false,
     approverGroupId = null,
     approverRoles = [],
     approverUserIds = [],
@@ -788,6 +806,7 @@ export async function create(orgId, data, scope = UNSCOPED) {
 
   if (!name) throw new ApiError(400, 'name is required');
   if (!effect) throw new ApiError(400, 'effect is required');
+  assertLoginNames(allowedPrincipals, 'allowedPrincipals');
   if (!maxSessionDuration || maxSessionDuration <= 0) {
     throw new ApiError(400, 'maxSessionDuration must be a positive integer');
   }
@@ -824,6 +843,9 @@ export async function create(orgId, data, scope = UNSCOPED) {
         osProvisioning,
         allowKeyDownload,
         isBreakGlass,
+        // Omitted → the column default (DOWNLOAD_ONLY).
+        ...(fileTransfer ? { fileTransfer } : {}),
+        filesOnly: !!filesOnly,
         approverGroupId: approverGroupId || null,
         approverRoles,
         approverUserIds,
@@ -884,6 +906,8 @@ export async function update(orgId, id, data, scope = UNSCOPED) {
     osProvisioning,
     allowKeyDownload,
     isBreakGlass,
+    fileTransfer,
+    filesOnly,
     approverGroupId,
     approverRoles,
     approverUserIds,
@@ -906,7 +930,15 @@ export async function update(orgId, id, data, scope = UNSCOPED) {
   if (targetEnvironments !== undefined) updateData.targetEnvironments = targetEnvironments;
   if (targetLabels !== undefined) updateData.targetLabels = targetLabels;
   if (targetServerIds !== undefined) updateData.targetServerIds = targetServerIds;
-  if (allowedPrincipals !== undefined) updateData.allowedPrincipals = allowedPrincipals;
+  if (allowedPrincipals !== undefined) {
+    // Names already on the policy keep working; new ones must be valid.
+    const kept = new Set(existing.allowedPrincipals || []);
+    assertLoginNames(
+      (Array.isArray(allowedPrincipals) ? allowedPrincipals : [allowedPrincipals]).filter((p) => !kept.has(p)),
+      'allowedPrincipals'
+    );
+    updateData.allowedPrincipals = allowedPrincipals;
+  }
   if (maxSessionDuration !== undefined) updateData.maxSessionDuration = maxSessionDuration;
   if (requireApproval !== undefined) updateData.requireApproval = requireApproval;
   if (autoApprove !== undefined) updateData.autoApprove = autoApprove;
@@ -915,6 +947,8 @@ export async function update(orgId, id, data, scope = UNSCOPED) {
   if (osProvisioning !== undefined) updateData.osProvisioning = osProvisioning;
   if (allowKeyDownload !== undefined) updateData.allowKeyDownload = allowKeyDownload;
   if (isBreakGlass !== undefined) updateData.isBreakGlass = isBreakGlass;
+  if (fileTransfer !== undefined) updateData.fileTransfer = fileTransfer;
+  if (filesOnly !== undefined) updateData.filesOnly = !!filesOnly;
   if (approverGroupId !== undefined) updateData.approverGroupId = approverGroupId || null;
   if (approverRoles !== undefined) updateData.approverRoles = approverRoles;
   if (approverUserIds !== undefined) updateData.approverUserIds = approverUserIds;

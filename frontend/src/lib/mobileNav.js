@@ -27,7 +27,7 @@ export const BOTTOM_NAV_ITEMS = [
     label: 'Connect',
     icon: Cable,
     to: '/connect',
-    sections: ['/terminals', '/servers', '/my-hosts', '/connections'],
+    sections: ['/terminals', '/files', '/servers', '/my-hosts', '/connections'],
   },
   {
     id: 'activity',

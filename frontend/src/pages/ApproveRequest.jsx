@@ -1,10 +1,11 @@
 import { useState, useEffect } from 'react';
 import { useParams, useSearchParams, Link } from 'react-router-dom';
-import { Loader2, CheckCircle2, XCircle, ShieldCheck, LogIn } from 'lucide-react';
+import { Loader2, CheckCircle2, XCircle, ShieldCheck, LogIn, Upload } from 'lucide-react';
 import EnvironmentBadge from '@/components/shared/EnvironmentBadge';
 import UserCell from '@/components/shared/UserCell';
 import { getApprovalRequest, submitApprovalDecision } from '@/services/approvalService';
 import AuthShell from '@/components/auth/AuthShell';
+import { UploadRequestedBadge } from '@/components/access-requests/ApprovalCard';
 import { useAuth } from '@/context/AuthContext';
 
 function fmtDuration(seconds) {
@@ -47,7 +48,9 @@ function ApproveRequest() {
       .finally(() => setLoading(false));
   }, [token]);
 
-  const decide = async (decision) => {
+  // opts.allowUpload: true only from "Approve with upload"; any other approve
+  // from this page grants download only.
+  const decide = async (decision, opts = {}) => {
     setError('');
     if (decision === 'reject' && !reason.trim()) {
       setError('Please provide a reason for rejecting.');
@@ -55,8 +58,10 @@ function ApproveRequest() {
     }
     setSubmitting(true);
     try {
-      const data = await submitApprovalDecision(token, decision, decision === 'reject' ? reason.trim() : undefined);
-      setResult({ decision, status: data?.status });
+      const data = await submitApprovalDecision(token, decision, decision === 'reject' ? reason.trim() : undefined, {
+        allowUpload: decision === 'approve' && opts.allowUpload === true,
+      });
+      setResult({ decision, status: data?.status, withUpload: decision === 'approve' && opts.allowUpload === true });
     } catch (err) {
       const status = err?.response?.status;
       if (status === 409) {
@@ -121,7 +126,7 @@ function ApproveRequest() {
                 <XCircle className="mx-auto h-12 w-12 text-destructive" />
               )}
               <p className="text-base font-semibold text-foreground">
-                Request {result.decision === 'approve' ? 'approved' : 'rejected'}
+                Request {result.decision === 'approve' ? (result.withUpload ? 'approved with upload' : 'approved') : 'rejected'}
               </p>
               <p className="text-sm text-muted-foreground">
                 The requester has been notified. You can close this page.
@@ -191,6 +196,16 @@ function ApproveRequest() {
                       <span className="text-muted-foreground">Reason:</span>{' '}
                       <span className="text-foreground">{request.reason}</span>
                     </div>
+                    {request.fileUploadRequested && (
+                      <div className="space-y-1 pt-1">
+                        <UploadRequestedBadge />
+                        <p className="text-xs text-muted-foreground">
+                          The requester also asked to upload files. Choose whether to allow it: without upload, the
+                          session can browse and download only. A policy set to Full file transfer always allows
+                          upload.
+                        </p>
+                      </div>
+                    )}
                   </div>
 
                   <div>
@@ -212,15 +227,25 @@ function ApproveRequest() {
                     </div>
                   )}
 
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
                     <button
                       onClick={() => decide('approve')}
                       disabled={submitting || needsSignIn}
-                      className="flex h-9 flex-1 items-center justify-center gap-1.5 rounded-md bg-emerald-600 text-sm font-medium text-white transition-colors hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+                      className="flex h-9 flex-1 items-center justify-center gap-1.5 rounded-md bg-emerald-600 px-3 text-sm font-medium text-white transition-colors hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
-                      Approve
+                      {request.fileUploadRequested ? 'Approve without upload' : 'Approve'}
                     </button>
+                    {request.fileUploadRequested && (
+                      <button
+                        onClick={() => decide('approve', { allowUpload: true })}
+                        disabled={submitting || needsSignIn}
+                        className="flex h-9 flex-1 items-center justify-center gap-1.5 rounded-md border border-emerald-600/50 px-3 text-sm font-medium text-emerald-700 transition-colors hover:bg-emerald-600/10 disabled:cursor-not-allowed disabled:opacity-50 dark:text-emerald-400"
+                      >
+                        {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
+                        Approve with upload
+                      </button>
+                    )}
                     <button
                       onClick={() => decide('reject')}
                       disabled={submitting || needsSignIn}

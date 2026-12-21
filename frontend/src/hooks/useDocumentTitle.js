@@ -16,6 +16,8 @@ const ROUTE_TITLES = {
   '/activity': 'Activity',
   '/admin': 'Administration',
   '/terminal': 'Terminal',
+  '/terminals': 'Terminals',
+  '/files': 'Files',
   '/login': 'Sign in',
   '/forgot-password': 'Reset password',
 };

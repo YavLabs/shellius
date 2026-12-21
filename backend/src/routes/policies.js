@@ -35,6 +35,8 @@ const validateQuery = (schema) => (req, res, next) => {
 const ENVIRONMENTS = ['demo', 'dev', 'staging', 'prod'];
 const EFFECTS = ['ALLOW', 'DENY'];
 const SUBJECT_TYPES = ['USER', 'GROUP', 'ROLE'];
+// Files panel rule (docs/plans/2.2.0-file-transfer-contract.md section 1).
+const FILE_TRANSFER = ['DISABLED', 'DOWNLOAD_ONLY', 'UPLOAD_ON_REQUEST', 'FULL'];
 
 const subjectSchema = Joi.object({
   subjectType: Joi.string().valid(...SUBJECT_TYPES).required(),
@@ -69,6 +71,9 @@ const policyBodySchema = Joi.object({
   osProvisioning: osProvisioningSchema,
   allowKeyDownload: Joi.boolean().default(false),
   isBreakGlass: Joi.boolean().default(false),
+  fileTransfer: Joi.string().valid(...FILE_TRANSFER),
+  // 2.2.0: every request this policy matches is "files only" (SFTP, no shell).
+  filesOnly: Joi.boolean().default(false),
   approverGroupId: Joi.string().allow(null, ''),
   approverRoles: Joi.array().items(Joi.string().max(100)).default([]),
   approverUserIds: Joi.array().items(Joi.string()).default([]),
@@ -92,6 +97,8 @@ const policyUpdateSchema = Joi.object({
   osProvisioning: osProvisioningSchema,
   allowKeyDownload: Joi.boolean(),
   isBreakGlass: Joi.boolean(),
+  fileTransfer: Joi.string().valid(...FILE_TRANSFER),
+  filesOnly: Joi.boolean(),
   approverGroupId: Joi.string().allow(null, ''),
   approverRoles: Joi.array().items(Joi.string().max(100)),
   approverUserIds: Joi.array().items(Joi.string()),

@@ -20,6 +20,7 @@ import * as serverService from './serverService.js';
 import * as userService from './userService.js';
 import * as groupService from './groupService.js';
 import * as policyService from './policyService.js';
+import { FILE_TRANSFER_POLICIES } from './fileTransferRules.js';
 import * as userInviteService from './userInviteService.js';
 import { resolveRole } from './roleService.js';
 import * as keystoreService from './keystoreService.js';
@@ -700,6 +701,20 @@ async function stageCredentialAtUpload(jobId, raw, files) {
   });
 }
 
+// Policy `fileTransfer` column (2.2.0). Blank keeps the default
+// (DOWNLOAD_ONLY on create, unchanged on overwrite); anything else must be
+// one of the enum values, so a typo fails the row instead of silently
+// importing a download-only policy the author meant to be FULL.
+function fileTransferOf(value) {
+  const v = str(value);
+  if (!v) return undefined;
+  const upper = v.toUpperCase().replace(/[\s-]+/g, '_');
+  if (!FILE_TRANSFER_POLICIES.includes(upper)) {
+    throw new Error(`Unknown fileTransfer "${v}" (use ${FILE_TRANSFER_POLICIES.join(', ')})`);
+  }
+  return upper;
+}
+
 async function commitPolicy(orgId, row, raw, overwrite, cache) {
   const name = str(raw.name);
   const subjects = [];
@@ -735,6 +750,10 @@ async function commitPolicy(orgId, row, raw, overwrite, cache) {
     autoApprove: bool(raw.autoApprove),
     priority: int(raw.priority, 100),
     allowKeyDownload: bool(raw.allowKeyDownload),
+    fileTransfer: fileTransferOf(raw.fileTransfer),
+    // 2.2.0 "files only" policy. Blank keeps the default (false on create,
+    // unchanged on overwrite).
+    filesOnly: bool(raw.filesOnly, undefined),
     approverGroupId,
     approverRoles: await Promise.all(
       list(raw.approverRoles).map(async (r) => {

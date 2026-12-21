@@ -9,6 +9,105 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Tracked here as work lands on `main`; moved into a dated section on release
 (`node scripts/version.mjs bump <major|minor|patch>`).
 
+## [2.2.0] - 2026-12-21
+
+2.2 is about copying files without asking for a static key. Native `sftp` and
+`scp` already worked with a Shellius certificate; what was missing was a way to
+do it from the browser, a way to do it from the CLI, and instructions anyone
+could follow. It also adds a standalone Files page and files-only (no shell)
+access, and closes two authorization bypasses found while reviewing it. See
+`docs/file-transfer.md`.
+
+### Added
+
+- **Files panel in the web terminal.** Browse, download, upload, rename,
+  delete and create folders on the server of the active SSH tab, over that
+  tab's own SSH connection. No key leaves Shellius, and it works on
+  private-IP servers without a VPN. Works for certificate, Keystore-identity
+  and Quick Connect sessions.
+- **Large files through Cloudflare.** Uploads are sent in checksummed chunks
+  (16 MiB by default) behind one progress bar, with pause, resume, per-chunk
+  retry and resume after a reload. Downloads stream and can be resumed. Up to
+  10 GB by default.
+- **Files page.** A standalone SFTP file manager (sidebar **Files**): open
+  any server you have approved SSH access to without starting a terminal,
+  with a folder tree, multi-select, drag and drop, folder upload, batch
+  download as one zip, rename, delete and recent locations. It runs its own
+  SFTP-only session, closed after 30 idle minutes by default (organization
+  file-transfer settings).
+- **Files-only (no shell) access.** Policies get a **Files only** switch and
+  requests a files-only access type: the user gets the Files page and
+  `shellius sftp`/`scp`, never a terminal or `shellius ssh`.
+- **Folder download as zip**, streamed, ZIP64, symlinks skipped, unreadable
+  files listed in `_shellius_skipped.txt`.
+- **Download-only by default.** New policy setting **File transfer**:
+  `DISABLED`, `DOWNLOAD_ONLY` (default), `UPLOAD_ON_REQUEST`, `FULL`. The
+  access request form gets "I need to upload files", and approvers can
+  approve without upload.
+- **Organization file-transfer settings**: kill switch, maximum size, chunk
+  size, default mode, Quick Connect mode, zip file limit.
+- **Audit** for every Files-panel action (`session.file.*`, plus `.denied`
+  variants), shown on the session and as markers in the recording.
+- **CLI: `shellius sftp <host>` and `shellius scp <src> <dst>`.** They use your
+  approved access, or offer to request it (`--reason`, `--duration`,
+  `--upload`), fetch short-lived credentials, run OpenSSH's `sftp`/`scp`, and
+  delete the key afterwards, including after Ctrl-C. `f` in the TUI host list
+  opens sftp. `shellius doctor` checks for `sftp` and `scp`.
+- **Transfer files help on the credential screen**: copy-ready `sftp`/`scp`
+  commands, WinSCP 6 steps, a straight answer for FileZilla (no SSH
+  certificate support), a VPN note for private addresses, and the same text in
+  the credential zip's `README.txt`.
+
+### Security
+
+- **API tokens could reach forbidden routes through path spelling.** The
+  token deny-list compared the raw path case-sensitively while Express routes
+  case-insensitively, so `/api/Terminal/...` reached the terminal and Files
+  API with an API token. Paths are now normalised before the check, and every
+  deny-listed router also refuses API tokens itself.
+- **An RDP approval could be used for SSH** (terminal, Files, key download).
+  It is now refused with `WRONG_PROTOCOL`.
+- Chat, email and token-link approvals grant download-only; upload needs an
+  explicit "Approve with upload".
+- Login names are validated when servers and policies are written; the CLI
+  verifies the pinned host key and refuses option-like logins.
+- Download-only is enforced by the API on every file call, not just hidden in
+  the UI. It applies to the Files panel only: a user with a shell, or with
+  downloaded credentials, can still write files wherever the server's
+  permissions allow. It is a guard rail with an audit trail; the boundary is
+  still who gets access to the server, as which user, for how long.
+- Downloads use short-lived tickets (10 minutes, bound to user, session and
+  path, void once the session ends) so the browser can download natively
+  without a token in the URL.
+- A policy made files-only narrows already
+  approved shell requests the next time they are used. Files-only access
+  that is download-only never gets a downloadable key (`FILES_ONLY_READ_ONLY`).
+- Files page: the same request reuses its open session; at most 10 open
+  servers per user and 2 per request (`TOO_MANY_SESSIONS`); 6 transfers per
+  user across sessions; stalled downloads are closed after 5 minutes.
+- Recursive delete stops if the tree changes under it (`TREE_CHANGED`) and
+  refuses trees other users can write to (`UNSAFE_TREE`); a batch shares one
+  file budget. No drag-out to the desktop and no remote paths in drag data. A
+  customer scope change, or moving a server to another customer, ends open
+  sessions that lost scope; sign-out clears Files recents.
+- Download links are pinned to the first client address that redeems them.
+
+### Changed
+
+- **Test CI.** A new `Tests` workflow runs the backend suite (against
+  Postgres and Redis), frontend tests and build, and the CLI's `go vet` and
+  tests on every pull request and push to `main`.
+
+### Migration notes
+
+- Two database migrations (`2_2_0_file_transfer`, `2_2_0_files_page`), applied
+  by the backend on start like earlier releases. No new environment variables.
+- Existing policies become `DOWNLOAD_ONLY` and requests approved before the
+  upgrade get download-only. Nobody gains upload until a policy allows it.
+- A self-managed nginx in front of Shellius needs the new `location` blocks
+  for the chunk and download routes (see `docs/file-transfer.md`); the
+  bundled configurations include them.
+
 ## [2.1.0] - 2026-09-25
 
 2.1 is about things that were quietly not happening. A recording that was never

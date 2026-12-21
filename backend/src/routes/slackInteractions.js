@@ -160,8 +160,10 @@ router.post('/interactions', async (req, res) => {
     );
   }
 
+  // approve = download only; approve_upload = "Approve with upload" (only
+  // offered when upload was requested; review() ignores it otherwise).
   const [verb, requestId] = String(action.value ?? '').split(':');
-  if (!['approve', 'deny'].includes(verb) || !requestId) {
+  if (!['approve', 'approve_upload', 'deny'].includes(verb) || !requestId) {
     return ephemeral(res, 'That button is no longer valid.');
   }
 
@@ -179,7 +181,8 @@ router.post('/interactions', async (req, res) => {
   });
   if (!request) return ephemeral(res, 'That request no longer exists.');
 
-  if (request.server?.environment === 'prod' && verb === 'approve') {
+  const approving = verb === 'approve' || verb === 'approve_upload';
+  if (request.server?.environment === 'prod' && approving) {
     if (!(await chatApprovalsAllowProd(orgId))) {
       return ephemeral(
         res,
@@ -192,8 +195,9 @@ router.post('/interactions', async (req, res) => {
     await accessRequestService.review({
       requestId,
       reviewerId: resolved.user.id,
-      decision: verb === 'approve' ? 'approve' : 'deny',
+      decision: approving ? 'approve' : 'deny',
       deniedReason: verb === 'deny' ? 'Denied from Slack' : undefined,
+      allowUpload: verb === 'approve_upload',
       via: 'slack',
     });
   } catch (err) {
@@ -208,7 +212,7 @@ router.post('/interactions', async (req, res) => {
   // again by anyone else reading the channel.
   return res.json({
     replace_original: true,
-    text: `${verb === 'approve' ? '✅ Approved' : '⛔️ Denied'} — access to ${host}, by ${who}.`,
+    text: `${approving ? (verb === 'approve_upload' ? '✅ Approved with upload' : '✅ Approved') : '⛔️ Denied'} — access to ${host}, by ${who}.`,
   });
 });
 

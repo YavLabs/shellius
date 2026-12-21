@@ -97,6 +97,11 @@ function summarize(ar, approver) {
       ? { hostname: ar.server.hostname, displayName: ar.server.displayName, environment: ar.server.environment }
       : null,
     approver: approver ? { name: approver.name, email: approver.email } : null,
+    // The page must offer "Approve with upload" explicitly: a plain approve
+    // from this link grants download only.
+    fileUploadRequested: !!ar.fileUploadRequested,
+    // "Files only" badge: SFTP, no shell (2.2.0).
+    accessType: ar.accessType || 'SHELL',
     // Lets the confirmation page ask for a sign-in up front rather than
     // offering buttons that are going to be refused.
     requiresSession: needsSession(ar),
@@ -131,6 +136,9 @@ router.get(
 const decisionSchema = Joi.object({
   decision: Joi.string().valid('approve', 'reject').required(),
   reason: Joi.string().max(1000).allow('', null),
+  // Only an explicit true grants upload (and only when it was requested
+  // under an UPLOAD_ON_REQUEST policy); omitted = download only.
+  allowUpload: Joi.boolean().default(false),
 });
 
 // POST /api/approvals/:token — apply the decision (consumes the token)
@@ -165,6 +173,7 @@ router.post(
       reviewerId: approverId,
       decision: value.decision === 'approve' ? 'approve' : 'deny',
       deniedReason: value.decision === 'reject' ? value.reason || 'Rejected via email' : undefined,
+      allowUpload: value.decision === 'approve' && value.allowUpload === true,
       via: viaSession ? 'email_link_session' : 'email_token',
     });
 

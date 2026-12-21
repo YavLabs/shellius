@@ -16,6 +16,7 @@ import {
   ScrollText,
   MessageSquare,
   RefreshCw,
+  FolderSync,
 } from 'lucide-react';
 import { canAny } from '@/lib/permissions';
 
@@ -142,6 +143,16 @@ export const ADMIN_SECTIONS = [
     icon: Zap,
     anyOf: ['quick_connect.settings'],
     keywords: ['quick connect', 'ad-hoc', 'adhoc', 'ssh'],
+  },
+  {
+    key: 'file-transfer',
+    group: 'organization',
+    label: 'File transfer',
+    description: 'Upload and download in the web terminal, size limits',
+    icon: FolderSync,
+    // Same permission as the access settings it sits beside (contract §3).
+    anyOf: ['org.access_settings'],
+    keywords: ['file transfer', 'sftp', 'scp', 'upload', 'download', 'zip', 'files', 'chunk', 'max file size'],
   },
   {
     key: 'posture',

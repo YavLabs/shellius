@@ -9,8 +9,26 @@ import (
 
 	"github.com/shellius/tui/internal/config"
 	"github.com/shellius/tui/internal/logx"
+	sshpkg "github.com/shellius/tui/internal/ssh"
+	"github.com/shellius/tui/internal/transfer"
 	"github.com/shellius/tui/internal/tui"
 )
+
+const usageText = `Usage: shellius [flags] [command]
+
+With no command, shellius opens the interactive TUI.
+
+Commands:
+  login <URL> [org-slug]   sign in to a Shellius server (device login)
+  sftp <host>              interactive sftp to a host with short-lived credentials
+  scp <src> <dst>          copy files to/from a host (one side is host:path)
+  doctor                   check config, credentials, logs and ssh/sftp/scp
+  help                     show this help
+
+Run "shellius sftp --help" or "shellius scp --help" for their flags.
+
+Flags:
+`
 
 // Build-time variables injected via -ldflags. Defaults are used for local
 // builds without version stamping.
@@ -32,6 +50,10 @@ func main() {
 	flag.StringVar(&serverURL, "server", "", "Shellius server URL (overrides config)")
 	flag.BoolVar(&showVersion, "version", false, "Print version and exit")
 	flag.BoolVar(&logout, "logout", false, "Clear stored credentials and exit")
+	flag.Usage = func() {
+		fmt.Fprint(flag.CommandLine.Output(), usageText)
+		flag.PrintDefaults()
+	}
 	flag.Parse()
 
 	if showVersion {
@@ -44,6 +66,10 @@ func main() {
 	subcmd := ""
 	if len(args) > 0 {
 		subcmd = args[0]
+	}
+	if subcmd == "help" {
+		flag.Usage()
+		os.Exit(0)
 	}
 
 	// Initialise the rolling log writer as early as possible so config.Load
@@ -111,6 +137,15 @@ func main() {
 	// Override server URL if provided on command line.
 	if serverURL != "" {
 		cfg.ServerURL = serverURL
+	}
+
+	// "shellius sftp <host>" / "shellius scp <src> <dst>" — native file
+	// transfer with short-lived credentials; see internal/transfer.
+	switch subcmd {
+	case "sftp":
+		os.Exit(transfer.RunSFTP(cfg, args[1:]))
+	case "scp":
+		os.Exit(transfer.RunSCP(cfg, args[1:]))
 	}
 
 	// Handle --logout before starting the TUI.
@@ -232,6 +267,18 @@ func runDoctor(configPath, logPath string) int {
 		}
 		if cfg.Role != "" {
 			fmt.Printf("Role        : %s\n", cfg.DisplayRole())
+		}
+	}
+
+	// --- OpenSSH client tools ---
+	// ssh connects; sftp and scp back `shellius sftp` / `shellius scp`.
+	fmt.Println(strings.Repeat("-", 44))
+	for _, t := range sshpkg.LookTools() {
+		if t.Err != nil {
+			fmt.Printf("%-12s: NOT FOUND in PATH — install the OpenSSH client\n", t.Name)
+			issues++
+		} else {
+			fmt.Printf("%-12s: %s  OK\n", t.Name, t.Path)
 		}
 	}
 

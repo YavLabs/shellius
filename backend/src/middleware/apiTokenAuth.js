@@ -47,6 +47,7 @@ export const FORBIDDEN_PREFIXES = [
   '/api/auth/sso',
   '/api/vault', // another person's personal vault, never
   '/api/terminal', // interactive shells belong to people
+  '/api/files', // so do Files page sessions (SFTP on a person's access)
   '/api/tokens', // a token must not mint or revoke tokens
   '/api/service-accounts',
 ];
@@ -56,12 +57,52 @@ const ALLOWED_EXACT = [{ method: 'GET', path: '/api/auth/me' }];
 
 const LAST_USED_THROTTLE_MS = 60_000;
 
-const pathOf = (req) => (req.originalUrl || req.url || '').split('?')[0];
+const rawPathOf = (req) => (req.originalUrl || req.url || '').split('?')[0].split('#')[0];
+
+/**
+ * The path as the router will understand it, for a comparison that can't be
+ * dodged by spelling. Express matches routes case-insensitively and tolerates
+ * trailing slashes, so `/api/Terminal/…` reaches the terminal router; this
+ * lowercases, percent-decodes (repeatedly, so `%252F` can't hide a `/`),
+ * turns backslashes into slashes, collapses `//`, and resolves `.` / `..`
+ * segments. Undecodable input keeps its raw (lowercased) form, which still
+ * only ever matches more strictly.
+ */
+export function normalizeApiPath(raw) {
+  let path = String(raw || '');
+  for (let i = 0; i < 5 && /%[0-9a-f]{2}/i.test(path); i += 1) {
+    try {
+      path = decodeURIComponent(path);
+    } catch {
+      break;
+    }
+  }
+  path = path.toLowerCase().replace(/\\/g, '/');
+  const out = [];
+  for (const seg of path.split('/')) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') out.pop();
+    else out.push(seg.trim());
+  }
+  return `/${out.join('/')}`;
+}
 
 export function isForbiddenPath(req) {
-  const path = pathOf(req);
+  const path = normalizeApiPath(rawPathOf(req));
   if (ALLOWED_EXACT.some((a) => a.method === req.method && a.path === path)) return false;
   return FORBIDDEN_PREFIXES.some((p) => path === p || path.startsWith(`${p}/`));
+}
+
+/**
+ * Defence in depth for routers that must never serve an API token, whatever
+ * path spelling got the request there: mounted after `authenticate` inside
+ * each router whose prefix is in FORBIDDEN_PREFIXES.
+ */
+export function denyApiTokens(req, res, next) {
+  if (req.auth?.type === 'api_token' || req.user?.isToken) {
+    return next(new ApiError(403, 'This endpoint cannot be used with an API token', { code: 'TOKEN_NOT_ALLOWED_HERE' }));
+  }
+  return next();
 }
 
 const bearerOf = (req) => {

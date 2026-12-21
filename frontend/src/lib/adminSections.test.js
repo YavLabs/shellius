@@ -35,6 +35,7 @@ describe('sections table', () => {
       ['organization', 'organization', 'org.update'],
       ['organization', 'ca', 'ca.view'],
       ['organization', 'quick-connect', 'quick_connect.settings'],
+      ['organization', 'file-transfer', 'org.access_settings'],
       ['organization', 'posture', 'posture.settings'],
       ['organization', 'audit-sinks', 'audit.sinks'],
       ['organization', 'updates', 'settings.updates'],

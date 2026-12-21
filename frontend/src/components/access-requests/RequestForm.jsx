@@ -9,6 +9,8 @@ import { useAuth } from '@/context/AuthContext';
 import { LINUX_USER_RE, defaultPrincipal } from '@/utils/principal';
 import PrivateIPWarning from '@/components/servers/PrivateIPWarning';
 import SearchableSelect from '@/components/ui/SearchableSelect';
+import { Checkbox } from '@/components/ui/checkbox';
+import { uploadCheckboxState } from '@/lib/fileTransfer';
 
 const DURATION_UNITS = [
   { label: 'minutes', value: 'minutes', factor: 60 },
@@ -24,7 +26,23 @@ const inputCls =
   'w-full rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-50';
 const labelCls = 'block text-xs font-medium text-muted-foreground mb-1';
 
-function RequestForm({ open, onClose, onSuccess, initialServerId = '' }) {
+/**
+ * Access types (2.2.0-files-page.md "Files-only access"). FILES_ONLY
+ * certificates carry `force-command=internal-sftp`, so even native tools get
+ * SFTP and nothing else.
+ */
+const ACCESS_TYPES = [
+  { value: 'FILES_ONLY', label: 'Files only (no shell)', help: 'SFTP only: browse, download and (if granted) upload. No terminal.' },
+  { value: 'SHELL', label: 'Shell and files', help: 'A full terminal session, plus file transfer as the policy allows.' },
+];
+
+/**
+ * `filesPage`: opened from the Files page — SSH only, and the access-type
+ * choice is shown with "Files only" selected by default. The choice is also
+ * shown (locked to Files only) whenever the matched policy forces it
+ * (intent `filesOnlyForced`).
+ */
+function RequestForm({ open, onClose, onSuccess, initialServerId = '', filesPage = false }) {
   const { user } = useAuth();
 
   const [servers, setServers] = useState([]);
@@ -37,6 +55,12 @@ function RequestForm({ open, onClose, onSuccess, initialServerId = '' }) {
   const [durationUnit, setDurationUnit] = useState('hours');
   const [principal, setPrincipal] = useState('');
   const [protocol, setProtocol] = useState('SSH');
+  // The matched policy's FileTransferPolicy (from the intent) decides whether
+  // "I need to upload files" is offered — see uploadCheckboxState().
+  const [intentFileTransfer, setIntentFileTransfer] = useState(null);
+  const [uploadRequested, setUploadRequested] = useState(false);
+  const [accessType, setAccessType] = useState(filesPage ? 'FILES_ONLY' : 'SHELL');
+  const [filesOnlyForced, setFilesOnlyForced] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
 
@@ -67,9 +91,13 @@ function RequestForm({ open, onClose, onSuccess, initialServerId = '' }) {
       setDurationUnit('hours');
       setPrincipal(defaultPrincipal(user));
       setProtocol('SSH');
+      setIntentFileTransfer(null);
+      setUploadRequested(false);
+      setAccessType(filesPage ? 'FILES_ONLY' : 'SHELL');
+      setFilesOnlyForced(false);
       setError('');
     }
-  }, [open, fetchServers, user, initialServerId]);
+  }, [open, fetchServers, user, initialServerId, filesPage]);
 
   // Whenever the selected server changes, fetch the access-intent so we
   // can preload a JIT-aware principal and the right protocol. This is
@@ -79,11 +107,19 @@ function RequestForm({ open, onClose, onSuccess, initialServerId = '' }) {
     if (!open || !serverId) return undefined;
     let cancelled = false;
     setLoadingIntent(true);
+    setIntentFileTransfer(null);
+    setUploadRequested(false);
+    setFilesOnlyForced(false);
     getAccessIntent(serverId)
       .then((intent) => {
         if (cancelled || !intent) return;
+        setIntentFileTransfer(intent.fileTransfer ?? null);
+        if (intent.filesOnlyForced) {
+          setFilesOnlyForced(true);
+          setAccessType('FILES_ONLY');
+        }
         if (intent.preferredPrincipal) setPrincipal(intent.preferredPrincipal);
-        if (intent.protocol === 'SSH' || intent.protocol === 'RDP') {
+        if (intent.protocol === 'SSH' || (intent.protocol === 'RDP' && !filesPage)) {
           setProtocol(intent.protocol);
         }
       })
@@ -96,13 +132,18 @@ function RequestForm({ open, onClose, onSuccess, initialServerId = '' }) {
     return () => {
       cancelled = true;
     };
-  }, [open, serverId]);
+  }, [open, serverId, filesPage]);
 
   // RDP uses the server's configured RDP account (injected by the gateway), not
   // an SSH/Linux principal — prefill it and don't apply Linux-username rules.
   useEffect(() => {
     if (isRdp) setPrincipal(selectedServer?.rdpUsername || 'Administrator');
   }, [isRdp, serverId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // File transfer is SSH only (no RDP file transfer in 2.2.0).
+  const uploadOption = isRdp ? uploadCheckboxState(null) : uploadCheckboxState(intentFileTransfer);
+  // Files only is an SSH (SFTP) concept; offered from the Files page, or locked on by policy.
+  const showAccessType = !isRdp && (filesPage || filesOnlyForced);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -129,6 +170,10 @@ function RequestForm({ open, onClose, onSuccess, initialServerId = '' }) {
       setError('An RDP account is required.');
       return;
     }
+    if (isRdp && filesOnlyForced) {
+      setError('The policy for this server allows files-only access, so RDP is not available on it.');
+      return;
+    }
     const requestedDuration = toSeconds(durationAmount, durationUnit);
     if (!requestedDuration || requestedDuration <= 0) {
       setError('Enter a valid duration.');
@@ -143,6 +188,11 @@ function RequestForm({ open, onClose, onSuccess, initialServerId = '' }) {
         requestedDuration,
         requestedPrincipal: trimmedPrincipal,
         protocol,
+        // Only sent when the option is on screen, so a backend that predates
+        // file transfer never sees an unknown field.
+        ...(uploadOption.send ? { fileUploadRequested: uploadOption.locked ? !!uploadOption.checked : uploadRequested } : {}),
+        // Only sent when the choice is on screen (same reason as above).
+        ...(showAccessType ? { accessType: filesOnlyForced ? 'FILES_ONLY' : accessType } : {}),
       });
       // Pass the created row (includes id/status/server) so callers — e.g.
       // the Terminals workspace — can open a request-status tab without a
@@ -191,8 +241,8 @@ function RequestForm({ open, onClose, onSuccess, initialServerId = '' }) {
           </div>
         ) : (
           <>
-        {/* Protocol */}
-        <div>
+        {/* Protocol (the Files page is SFTP, so SSH only there) */}
+        <div className={filesPage ? 'hidden' : undefined}>
           <label className={labelCls}>Protocol</label>
           <div className="flex gap-4">
             {['SSH', 'RDP'].map((p) => (
@@ -283,6 +333,66 @@ function RequestForm({ open, onClose, onSuccess, initialServerId = '' }) {
             </p>
           )}
         </div>
+
+        {isRdp && filesOnlyForced && (
+          <p className="rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-400">
+            The policy for this server allows files-only (SFTP) access. Switch to SSH to request it.
+          </p>
+        )}
+
+        {showAccessType && (
+          <fieldset>
+            <legend className={labelCls}>Access type</legend>
+            <div className="space-y-2">
+              {ACCESS_TYPES.map((t) => {
+                const disabled = filesOnlyForced && t.value !== 'FILES_ONLY';
+                return (
+                  <label key={t.value} className={`flex items-start gap-2 ${disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'}`}>
+                    <input
+                      type="radio"
+                      name="accessType"
+                      value={t.value}
+                      checked={(filesOnlyForced ? 'FILES_ONLY' : accessType) === t.value}
+                      disabled={disabled}
+                      onChange={() => setAccessType(t.value)}
+                      className="mt-0.5 h-4 w-4 accent-primary"
+                    />
+                    <span>
+                      <span className="block text-sm text-foreground">{t.label}</span>
+                      <span className="block text-[11px] text-muted-foreground">{t.help}</span>
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+            {filesOnlyForced && (
+              <p id="access-type-help" className="mt-1 text-[11px] text-muted-foreground">
+                The policy for this server allows files-only access.
+              </p>
+            )}
+          </fieldset>
+        )}
+
+        {uploadOption.visible && (
+          <div>
+            <label className={`flex items-start gap-2 ${uploadOption.locked ? 'cursor-not-allowed' : 'cursor-pointer'}`}>
+              <Checkbox
+                className="mt-0.5"
+                checked={uploadOption.locked ? !!uploadOption.checked : uploadRequested}
+                disabled={uploadOption.locked}
+                onChange={(e) => setUploadRequested(e.target.checked)}
+                aria-describedby="upload-requested-help"
+              />
+              <span className={`text-sm ${uploadOption.locked && !uploadOption.checked ? 'text-muted-foreground' : 'text-foreground'}`}>
+                I need to upload files
+              </span>
+            </label>
+            <p id="upload-requested-help" className="mt-1 pl-6 text-[11px] text-muted-foreground">
+              {uploadOption.note ||
+                'Downloading is always allowed. Tick this to also upload files, from the Files page or the terminal’s Files panel.'}
+            </p>
+          </div>
+        )}
           </>
         )}
 

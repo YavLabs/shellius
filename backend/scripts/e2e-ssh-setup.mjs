@@ -52,11 +52,18 @@ import { fileURLToPath } from 'url';
 import prisma from '../src/config/db.js';
 import * as keystoreService from '../src/services/keystoreService.js';
 import * as serverService from '../src/services/serverService.js';
+import * as policyService from '../src/services/policyService.js';
 import { UNSCOPED } from '../src/lib/scope.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(__dirname, '..', '..');
 const AUTH_FILE = path.join(REPO, 'frontend', 'e2e', '.auth.ssh.json');
+const DOWNLOAD_ONLY_HOST = 'ssh-bravo';
+// files-page.spec.js requests access to this host from the Files page, so it
+// must exist WITHOUT an approved request. It is a second server record for
+// ssh-charlie's container, covered by an auto-approve policy for the e2e user.
+const REQUEST_HOST = 'ssh-delta';
+const REQUEST_POLICY = 'E2E auto-approve (ssh-delta)';
 const KEYS_DIR = path.join(REPO, 'data', 'e2e-ssh');
 
 const EMAIL = 'e2e-ssh@shellius.test';
@@ -235,6 +242,48 @@ for (const target of addresses) {
   servers.push({ id: server.id, hostname: target.hostname, displayName: target.displayName, ip: target.ip });
 }
 
+// ── Request-access target (no approved request) ───────────────────────────
+const charlie = servers.find((x) => x.hostname === 'ssh-charlie');
+{
+  const existing = await prisma.server.findFirst({ where: { orgId: org.id, hostname: REQUEST_HOST }, select: { id: true } });
+  const data = {
+    hostname: REQUEST_HOST,
+    displayName: 'E2E ssh-delta',
+    description: 'Second record for the ssh-charlie container, used by the request-access browser test',
+    ipAddress: charlie.ip,
+    port: 22,
+    protocol: 'ssh',
+    environment: 'dev',
+    sshUser: SSH_USER,
+    authMode: 'credential',
+    credentialId: credential.id,
+    isActive: true,
+  };
+  const delta = existing
+    ? await serverService.updateServer(org.id, existing.id, data, UNSCOPED)
+    : await serverService.createServer(org.id, customer.id, data, UNSCOPED);
+  await prisma.server.update({
+    where: { id: delta.id },
+    data: { hostKeyFingerprint: null, hostKeyAlgorithm: null, hostKeyPinnedAt: null },
+  });
+
+  const policyData = {
+    name: REQUEST_POLICY,
+    description: 'Throwaway policy for the Playwright Files page suite',
+    effect: 'ALLOW',
+    targetServerIds: [delta.id],
+    allowedPrincipals: [SSH_USER],
+    maxSessionDuration: 7200,
+    autoApprove: true,
+    requireApproval: false,
+    fileTransfer: 'FULL',
+    subjects: [{ subjectType: 'USER', subjectId: user.id }],
+  };
+  const oldPolicy = await prisma.accessPolicy.findFirst({ where: { orgId: org.id, name: REQUEST_POLICY }, select: { id: true } });
+  if (oldPolicy) await policyService.update(org.id, oldPolicy.id, policyData, UNSCOPED);
+  else await policyService.create(org.id, policyData, UNSCOPED);
+}
+
 // ── One APPROVED, unexpired access request per server ─────────────────────
 await prisma.accessRequest.deleteMany({ where: { requesterId: user.id } });
 for (const server of servers) {
@@ -251,6 +300,9 @@ for (const server of servers) {
       approvedDuration: 7200,
       approvedAt: new Date(),
       expiresAt: new Date(Date.now() + 2 * 60 * 60 * 1000),
+      // file-transfer.spec.js: ssh-bravo is the download-only host, every
+      // other target may upload.
+      fileTransferMode: server.hostname === DOWNLOAD_ONLY_HOST ? 'DOWNLOAD' : 'FULL',
     },
     select: { id: true },
   });
@@ -260,7 +312,7 @@ for (const server of servers) {
 await fs.promises.mkdir(path.dirname(AUTH_FILE), { recursive: true });
 await fs.promises.writeFile(
   AUTH_FILE,
-  JSON.stringify({ email: EMAIL, password, sshUser: SSH_USER, servers }, null, 2),
+  JSON.stringify({ email: EMAIL, password, sshUser: SSH_USER, servers, fileTransfer: { downloadOnlyHost: DOWNLOAD_ONLY_HOST }, filesPage: { requestHost: REQUEST_HOST } }, null, 2),
   { mode: 0o600 }
 );
 

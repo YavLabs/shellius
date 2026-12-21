@@ -1,4 +1,4 @@
-import { Bell, Building2, FileKey, KeyRound, KeySquare, LayoutDashboard, Lock, Network, Radar, ScrollText, Server, SquareTerminal, Terminal } from 'lucide-react';
+import { Bell, Building2, FileKey, FolderOpen, KeyRound, KeySquare, LayoutDashboard, Lock, Network, Radar, ScrollText, Server, SquareTerminal, Terminal } from 'lucide-react';
 
 /**
  * The app's grouped navigation — the desktop sidebar and the phone "More"
@@ -10,6 +10,7 @@ export const NAV_SECTIONS = [
     items: [
       { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, to: '/' },
       { id: 'terminals', label: 'Terminals', icon: SquareTerminal, to: '/terminals' },
+      { id: 'files', label: 'Files', icon: FolderOpen, to: '/files' },
       { id: 'notifications', label: 'Notifications', icon: Bell, to: '/notifications' },
     ],
   },

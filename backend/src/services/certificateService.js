@@ -84,8 +84,18 @@ export async function issue({
   if (certType !== 'USER') throw new ApiError(400, 'Only USER certificates can be issued directly');
   const badExt = Object.keys(extensions || {}).filter((k) => !ALLOWED_EXTENSIONS.has(k));
   if (badExt.length > 0) throw new ApiError(400, `Unsupported certificate extension(s): ${badExt.join(', ')}`);
+  // The one critical option Shellius signs is force-command=internal-sftp
+  // ("files only", 2.2.0) — it only ever narrows what the certificate can do.
+  // Anything else is refused (caService.assertCriticalOptions).
   if (criticalOptions && Object.keys(criticalOptions).length > 0) {
-    throw new ApiError(400, 'Critical options cannot be set on directly issued certificates');
+    try {
+      caService.assertCriticalOptions(criticalOptions);
+    } catch {
+      throw new ApiError(400, 'Critical options cannot be set on directly issued certificates (only force-command=internal-sftp)');
+    }
+    if (Object.keys(extensions || {}).length > 0) {
+      throw new ApiError(400, 'A files-only certificate cannot carry extensions');
+    }
   }
   if (!userId) throw new ApiError(400, 'userId is required');
   if (!publicKey) throw new ApiError(400, 'publicKey is required');

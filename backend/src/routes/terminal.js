@@ -17,6 +17,7 @@ import Joi from 'joi';
 import asyncHandler from '../utils/asyncHandler.js';
 import ApiError from '../utils/ApiError.js';
 import authenticate from '../middleware/auth.js';
+import { denyApiTokens } from '../middleware/apiTokenAuth.js';
 import tenant from '../middleware/tenant.js';
 import audit from '../middleware/audit.js';
 import prisma from '../config/db.js';
@@ -26,10 +27,12 @@ import * as wsTicketService from '../services/wsTicketService.js';
 import * as recoveryService from '../services/terminalRecoveryService.js';
 import * as sessionService from '../services/sessionService.js';
 import { userRateLimiter } from '../middleware/rateLimiter.js';
+import * as sftpService from '../services/sftpService.js';
+import filesRouter from './terminalFiles.js';
 
 const router = express.Router();
 
-router.use(authenticate, tenant);
+router.use(authenticate, denyApiTokens, tenant);
 
 const wsTicketLimiter = userRateLimiter({ keyPrefix: 'rl:ws-ticket', windowSeconds: 60, max: 30 });
 
@@ -83,7 +86,7 @@ function mapHubError(err) {
 router.get(
   '/sessions',
   asyncHandler(async (req, res) => {
-    const sessions = hub.list(req.user.userId, req.orgId);
+    const sessions = await sftpService.decorateSessions(req.orgId, hub.list(req.user.userId, req.orgId));
     res.json({ success: true, data: { sessions } });
   })
 );
@@ -241,5 +244,8 @@ router.post(
     res.json({ success: true, data: { session } });
   })
 );
+
+// Files panel (2.2.0): /sessions/:id/files… — see routes/terminalFiles.js.
+router.use(filesRouter);
 
 export default router;

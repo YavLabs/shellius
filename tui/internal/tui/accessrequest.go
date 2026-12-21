@@ -102,6 +102,18 @@ type AccessRequestModel struct {
 	principals      []string // allowed principals (from intent); empty = free input
 	principalIdx    int      // index into principals when len > 1
 
+	// uploadRequested is "I need to upload files" (fileUploadRequested).
+	// Offered when the intent's policy is UPLOAD_ON_REQUEST; shown ticked and
+	// locked when it is FULL. ctrl+t toggles it.
+	uploadRequested bool
+	// sshOnly pins the protocol to SSH: set for file transfer (sftp needs
+	// an SSH grant) so neither the intent nor the p key can switch it.
+	sshOnly bool
+	// prefillPrincipal is a principal named on the command line.
+	prefillPrincipal string
+	// filesOnly (--files-only) submits accessType FILES_ONLY.
+	filesOnly bool
+
 	spinner  spinner.Model
 	request  api.AccessRequest
 	errMsg   string
@@ -155,6 +167,58 @@ func NewAccessRequestModel(client *api.Client, host api.Host) AccessRequestModel
 	return m
 }
 
+// RequestPrefill seeds the form from command-line flags.
+type RequestPrefill struct {
+	Reason      string
+	DurationSec int
+	Principal   string
+	Upload      bool
+	// FilesOnly makes the new request files only (accessType FILES_ONLY).
+	FilesOnly bool
+	// SSHOnly pins the protocol to SSH (file transfer).
+	SSHOnly bool
+}
+
+// WithPrefill returns m with the form fields seeded from p. Zero values leave
+// the defaults alone.
+func (m AccessRequestModel) WithPrefill(p RequestPrefill) AccessRequestModel {
+	if p.Reason != "" {
+		m.inputs[arFieldReason].SetValue(p.Reason)
+	}
+	if p.DurationSec > 0 {
+		if p.DurationSec%3600 == 0 {
+			m.durationUnitIdx = 1
+			m.inputs[arFieldAmount].SetValue(strconv.Itoa(p.DurationSec / 3600))
+		} else {
+			m.durationUnitIdx = 0
+			mins := (p.DurationSec + 59) / 60
+			m.inputs[arFieldAmount].SetValue(strconv.Itoa(mins))
+		}
+	}
+	if p.Principal != "" {
+		m.prefillPrincipal = p.Principal
+		m.inputs[arFieldPrincipal].SetValue(p.Principal)
+	}
+	m.uploadRequested = p.Upload
+	m.filesOnly = p.FilesOnly
+	if p.SSHOnly {
+		m.sshOnly = true
+		m.protocolSSH = true
+	}
+	return m
+}
+
+// uploadOffered reports whether the form shows the upload option.
+func (m AccessRequestModel) uploadOffered() bool {
+	return m.protocolSSH && (m.intent.OffersUpload() || m.uploadRequested)
+}
+
+// uploadLocked reports whether the policy already grants upload (FULL), so
+// the option is shown ticked and cannot be changed.
+func (m AccessRequestModel) uploadLocked() bool {
+	return m.intent.FileTransfer == api.FileTransferFull
+}
+
 func (m AccessRequestModel) Init() tea.Cmd {
 	return tea.Batch(
 		m.inputs[0].Focus(),
@@ -195,9 +259,25 @@ func (m AccessRequestModel) Update(msg tea.Msg) (AccessRequestModel, tea.Cmd) {
 			// Set the text field to the first allowed principal.
 			m.inputs[arFieldPrincipal].SetValue(m.principals[0])
 		}
+		// A principal named on the command line (user@host) wins, as long
+		// as the policy's list (if it has one) contains it.
+		if m.prefillPrincipal != "" {
+			if len(m.principals) == 0 {
+				m.inputs[arFieldPrincipal].SetValue(m.prefillPrincipal)
+			}
+			for i, p := range m.principals {
+				if p == m.prefillPrincipal {
+					m.principalIdx = i
+					m.inputs[arFieldPrincipal].SetValue(p)
+				}
+			}
+		}
 		// Pre-select protocol from intent.
-		if msg.intent.Protocol == "RDP" {
+		if msg.intent.Protocol == "RDP" && !m.sshOnly {
 			m.protocolSSH = false
+		}
+		if m.uploadLocked() {
+			m.uploadRequested = true
 		}
 
 		// If the user already has active access, skip the form and jump straight
@@ -338,7 +418,7 @@ func (m AccessRequestModel) handleFormKey(msg tea.KeyMsg) (AccessRequestModel, t
 			return m, nil
 		}
 		// On reason field, left/right toggles protocol.
-		if m.focusIdx == arFieldReason {
+		if m.focusIdx == arFieldReason && !m.sshOnly {
 			m.protocolSSH = !m.protocolSSH
 			return m, nil
 		}
@@ -346,9 +426,18 @@ func (m AccessRequestModel) handleFormKey(msg tea.KeyMsg) (AccessRequestModel, t
 	case "p":
 		// 'p' anywhere on form toggles protocol (shortcut).
 		if m.focusIdx != arFieldReason && m.focusIdx != arFieldPrincipal {
-			m.protocolSSH = !m.protocolSSH
+			if !m.sshOnly {
+				m.protocolSSH = !m.protocolSSH
+			}
 			return m, nil
 		}
+
+	case "ctrl+t":
+		// "I need to upload files" — only where the policy offers it.
+		if m.uploadOffered() && !m.uploadLocked() {
+			m.uploadRequested = !m.uploadRequested
+		}
+		return m, nil
 
 	case "enter":
 		if m.focusIdx == arFieldCount-1 {
@@ -421,8 +510,18 @@ func (m AccessRequestModel) validateAndSubmit() tea.Cmd {
 
 	client := m.client
 	host := m.host
+	upload := m.uploadRequested && protocol == "SSH"
+	filesOnly := m.filesOnly && protocol == "SSH"
 	return func() tea.Msg {
-		req, err := client.SubmitAccessRequest(host.ID, reason, durationSec, principalVal, protocol)
+		req, err := client.SubmitAccessRequestWithOptions(api.SubmitRequest{
+			ServerID:            host.ID,
+			Reason:              reason,
+			DurationSec:         durationSec,
+			Principal:           principalVal,
+			Protocol:            protocol,
+			FileUploadRequested: upload,
+			FilesOnly:           filesOnly,
+		})
 		if err != nil {
 			return arErrMsg{err: err}
 		}
@@ -531,7 +630,9 @@ func (m AccessRequestModel) View() string {
 		card.WriteString(MutedStyle.Render("URL: "))
 		card.WriteString(CodeStyle.Render(m.webURL))
 		card.WriteString("\n\n")
-		card.WriteString(DimStyle.Render("Key download is disabled by policy. Use the web terminal to connect."))
+		card.WriteString(DimStyle.Render("Key download is disabled by policy. Use the web terminal to connect;"))
+		card.WriteString("\n")
+		card.WriteString(DimStyle.Render("for file transfer, use its Files panel."))
 		card.WriteString("\n\n")
 		card.WriteString(HelpBarStyle.Render("esc go back"))
 		b.WriteString(RoundedPanel(card.String(), m.formWidth()))
@@ -557,7 +658,10 @@ func (m AccessRequestModel) renderForm() string {
 	b.WriteString(FormFieldLabel("Protocol", false, false))
 	b.WriteString("\n")
 	var protoStr string
-	if m.protocolSSH {
+	if m.sshOnly {
+		protoStr = lipgloss.NewStyle().Foreground(lipgloss.Color(colorAccent)).Bold(true).Render("● SSH") +
+			"  " + DimStyle.Render("(file transfer needs SSH)")
+	} else if m.protocolSSH {
 		protoStr = lipgloss.NewStyle().Foreground(lipgloss.Color(colorAccent)).Bold(true).Render("● SSH") +
 			"  " + MutedStyle.Render("○ RDP") +
 			"  " + DimStyle.Render("(p to toggle)")
@@ -601,6 +705,25 @@ func (m AccessRequestModel) renderForm() string {
 	}
 	b.WriteString("\n")
 
+	// "I need to upload files" — only where the policy offers it.
+	if m.uploadOffered() {
+		b.WriteString("\n")
+		b.WriteString(FormFieldLabel("Upload files", false, false))
+		b.WriteString("\n")
+		switch {
+		case m.uploadLocked():
+			b.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color(colorAccent)).Bold(true).Render("[x] I need to upload files") +
+				"  " + DimStyle.Render("(upload is allowed by policy)"))
+		case m.uploadRequested:
+			b.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color(colorAccent)).Bold(true).Render("[x] I need to upload files") +
+				"  " + DimStyle.Render("(ctrl+t to toggle)"))
+		default:
+			b.WriteString(MutedStyle.Render("[ ] I need to upload files") +
+				"  " + DimStyle.Render("(ctrl+t to toggle)"))
+		}
+		b.WriteString("\n")
+	}
+
 	// Inline form validation error
 	if m.formErr != "" {
 		b.WriteString("\n")
@@ -633,6 +756,14 @@ func formatDuration(d time.Duration) string {
 // nowFunc is a variable so tests can override it.
 var nowFunc = time.Now
 
+// IsKeyDownloadDisabled reports whether a GetSshCredentials error is the
+// policy refusal (key download off, or a Keystore-identity server) rather
+// than a permission or transport failure. Exported for `shellius sftp/scp`.
+func IsKeyDownloadDisabled(err error) bool { return isKeyDownloadDisabled(err) }
+
+// ErrorText renders an API error for a human; see errorText.
+func ErrorText(err error) string { return errorText(err) }
+
 // isKeyDownloadDisabled returns true when the error from GetSshCredentials
 // indicates that key download is disabled by policy (HTTP 403).
 func isKeyDownloadDisabled(err error) bool {
@@ -650,6 +781,12 @@ func isKeyDownloadDisabled(err error) bool {
 		// the user to a web terminal that refuses them for the same reason —
 		// while hiding the API's own explanation of what they are missing.
 		if httpErr.Code == "PERMISSION_DENIED" {
+			return false
+		}
+		// Neither is "key download is off, use the web terminal": a
+		// download-only files grant can't use a terminal at all, and an RDP
+		// grant has no SSH side. Show the API's own sentence instead.
+		if httpErr.Code == api.CodeFilesOnlyReadOnly || httpErr.Code == api.CodeWrongProtocol {
 			return false
 		}
 		msg := strings.ToLower(httpErr.Message)

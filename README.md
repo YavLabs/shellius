@@ -9,7 +9,7 @@
 
 <p align="center">
   <a href="#license"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License" /></a>
-  <img src="https://img.shields.io/badge/version-2.1.0-green.svg" alt="Version" />
+  <img src="https://img.shields.io/badge/version-2.2.0-green.svg" alt="Version" />
   <img src="https://img.shields.io/badge/docker-compose-blue.svg" alt="Docker" />
   <img src="https://img.shields.io/badge/go-1.22+-00ADD8.svg" alt="Go" />
   <img src="https://img.shields.io/badge/node-20+-339933.svg" alt="Node" />
@@ -28,6 +28,7 @@ Shellius replaces static SSH keys and shared RDP passwords with **short-lived, s
 - **Multi-protocol** -- SSH via OpenSSH certificates and RDP via Apache Guacamole (browser RDP, server-injected credentials)
 - **Browser web terminal** -- xterm.js + WebSocket for SSH, full Guacamole client for RDP
 - **Companion TUI** -- Go/Bubble Tea client with device-auth login, fuzzy host search, and direct SSH handoff
+- **File transfer** -- Files panel in the web terminal (chunked resumable uploads, resumable downloads, folder zip; download-only by default, upload by policy or request), `shellius sftp` / `shellius scp`, and WinSCP instructions for downloaded keys. See [docs/file-transfer.md](docs/file-transfer.md)
 - **Session recording** -- asciinema `.cast` files for SSH sessions, replayable in the web UI
 - **Audit log** -- immutable, taxonomy-based events with CSV/JSON export
 - **Multi-tenant** -- every record scoped by `org_id`, enforced at the query layer
@@ -180,9 +181,22 @@ token until you explicitly run `shellius logout`.
 |---|---|
 | `↑` / `↓` | Navigate the active-access list |
 | `↵` | SSH into the selected server |
+| `f` | Open sftp to the selected server (in `/servers`) |
 | `/` | Open the slash-command palette (fuzzy search) |
 | `?` | Open the help overlay |
 | `Ctrl+C` | Quit |
+
+### Copying files
+
+```bash
+shellius sftp web-01                        # interactive sftp session
+shellius scp web-01:/var/log/app.log .      # download
+shellius scp -r ./build web-01:/srv/app     # upload a folder
+```
+
+Both use your approved access for the host, or offer to request it
+(`--reason`, `--duration`, `--upload`), and delete the short-lived key when
+they exit. See [docs/file-transfer.md](docs/file-transfer.md).
 
 ### Slash commands
 

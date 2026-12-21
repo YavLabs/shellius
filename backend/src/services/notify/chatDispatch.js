@@ -33,7 +33,7 @@ const ENQUEUE_TIMEOUT_MS = 2000;
  * confirmation dialog naming the server, so a press is deliberate rather than
  * a mis-tap in a busy channel.
  */
-async function buildActions({ orgId, event, context }) {
+export async function buildActions({ orgId, event, context }) {
   if (event.key !== 'access_request.submitted') return [];
   const requestId = context?.accessRequestId;
   if (!requestId) return [];
@@ -41,23 +41,32 @@ async function buildActions({ orgId, event, context }) {
   const isProd = context.environment === 'prod';
   if (isProd && !(await chatApprovalsAllowProd(orgId))) return [];
 
+  const confirm = (withUpload) =>
+    isProd
+      ? {
+          confirm: {
+            title: withUpload ? 'Approve production access with upload?' : 'Approve production access?',
+            text: `This grants access to ${context.serverName || 'a production server'} immediately${withUpload ? ', including file upload' : ''}.`,
+            ok: 'Approve',
+            danger: true,
+          },
+        }
+      : {};
+
+  // A plain Approve never grants upload: when the requester asked for it,
+  // granting it is its own, explicit button.
+  const uploadRequested = !!context.fileUploadRequested;
   return [
     {
       id: 'approve_request',
-      label: 'Approve',
+      label: uploadRequested ? 'Approve without upload' : 'Approve',
       value: `approve:${requestId}`,
       style: 'primary',
-      ...(isProd
-        ? {
-            confirm: {
-              title: 'Approve production access?',
-              text: `This grants access to ${context.serverName || 'a production server'} immediately.`,
-              ok: 'Approve',
-              danger: true,
-            },
-          }
-        : {}),
+      ...confirm(false),
     },
+    ...(uploadRequested
+      ? [{ id: 'approve_request_upload', label: 'Approve with upload', value: `approve_upload:${requestId}`, ...confirm(true) }]
+      : []),
     { id: 'deny_request', label: 'Deny', value: `deny:${requestId}`, style: 'danger' },
   ];
 }

@@ -32,6 +32,10 @@ type hostsErrMsg struct{ err error }
 // The parent app always routes through the intent/form flow.
 type hostSelectedMsg struct{ host api.Host }
 
+// hostTransferMsg is sent when the user presses f on a host: same access
+// flow as hostSelectedMsg, but the approved grant opens sftp, not ssh.
+type hostTransferMsg struct{ host api.Host }
+
 // HostListModel is the Bubble Tea model for the filterable host list.
 type HostListModel struct {
 	client       *api.Client
@@ -141,6 +145,14 @@ func (m HostListModel) Update(msg tea.Msg) (HostListModel, tea.Cmd) {
 			}
 			return m, nil
 
+		case "f":
+			// Like j/k/g/r, f is a command key here rather than filter text.
+			if len(m.filtered) > 0 && m.cursor < len(m.filtered) {
+				host := m.filtered[m.cursor]
+				return m, func() tea.Msg { return hostTransferMsg{host: host} }
+			}
+			return m, nil
+
 		case "r", "ctrl+r":
 			m.state = hostListStateLoading
 			m.allHosts = nil
@@ -173,19 +185,26 @@ func (m HostListModel) Update(msg tea.Msg) (HostListModel, tea.Cmd) {
 }
 
 func (m *HostListModel) applyFilter() {
-	q := strings.ToLower(strings.TrimSpace(m.filter.Value()))
+	m.filtered = MatchHosts(m.allHosts, m.filter.Value())
+}
+
+// MatchHosts returns the hosts matching query the way the host-list filter
+// does: a case-insensitive fuzzy match over name, hostname, customer and
+// environment. An empty query matches everything. `shellius sftp/scp` use it
+// so a name that works in the filter also works on the command line.
+func MatchHosts(hosts []api.Host, query string) []api.Host {
+	q := strings.ToLower(strings.TrimSpace(query))
 	if q == "" {
-		m.filtered = m.allHosts
-		return
+		return hosts
 	}
 	var out []api.Host
-	for _, h := range m.allHosts {
+	for _, h := range hosts {
 		haystack := strings.ToLower(h.Name + " " + h.Hostname + " " + h.CustomerName + " " + h.Environment)
 		if fuzzyMatch(q, haystack) {
 			out = append(out, h)
 		}
 	}
-	m.filtered = out
+	return out
 }
 
 // fuzzyMatch returns true if every character in needle appears in haystack in order.

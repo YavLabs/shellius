@@ -57,29 +57,16 @@ import prisma from '../config/db.js';
 import config from '../config/index.js';
 import logger from '../utils/logger.js';
 import ApiError from '../utils/ApiError.js';
-import * as accessRequestService from './accessRequestService.js';
 import * as sessionService from './sessionService.js';
 import * as rdpService from './rdpService.js';
 import * as rdpRecordingService from './rdpRecordingService.js';
 import * as storageService from './storageService.js';
 import * as sshConnect from './sshConnect.js';
-import * as quickConnectService from './quickConnectService.js';
 import * as wsTicketService from './wsTicketService.js';
 import * as hub from './terminalHub.js';
+import * as target from './connectionTarget.js';
+import { resolveScope } from '../lib/scope.js';
 import GuacamoleLite from 'guacamole-lite';
-import { permissionsForUser } from './roleService.js';
-import { resolveScope, isUnscoped } from '../lib/scope.js';
-
-/**
- * Scope check for the WebSocket paths. `assertServerInScope` throws an
- * ApiError, which is the right shape for an HTTP route but not for a socket
- * upgrade — here the caller closes the socket instead, so this returns a
- * boolean.
- */
-function inScopeServer(scope, server) {
-  if (isUnscoped(scope)) return true;
-  return !!server && scope.customerIds.includes(server.customerId);
-}
 
 const GUACD_HOST = process.env.GUACD_HOST || '127.0.0.1';
 const GUACD_PORT = parseInt(process.env.GUACD_PORT, 10) || 4822;
@@ -213,6 +200,17 @@ async function openRecordingWriter(sessionId, orgId, { rows, cols }) {
             sessionId,
             error: err.message,
           });
+        }
+      },
+      // asciinema v2 marker event — the file transfers (2.2.0) become
+      // chapters in the player. Label only: a path and a size, never content.
+      marker(label) {
+        if (closed) return;
+        try {
+          const elapsed = (Date.now() - startTs) / 1000;
+          passThrough.write(JSON.stringify([elapsed, 'm', String(label)]) + '\n');
+        } catch (err) {
+          logger.warn('terminalService: recording marker error', { sessionId, error: err.message });
         }
       },
       async waitUpload() {
@@ -491,49 +489,6 @@ function sendControl(ws, obj) {
 }
 
 /**
- * Add mode-specific guidance to an ssh2 auth failure so users know what to
- * fix, without changing the underlying error for anything else.
- */
-function humanizeConnectError(err, authMethod, host) {
-  const msg = err?.message || 'SSH connection failed';
-  if (err?.code === 'SSH_CONNECT_FAILED' && /authentication failed/i.test(msg)) {
-    if (authMethod === 'certificate') {
-      return `${msg} Verify the target host has been bootstrapped with the Shellius CA and sshd was reloaded, and that the requested principal matches an existing local user.`;
-    }
-    if (authMethod === 'credential') {
-      return `${msg} Verify the identity's username, key, and/or password for ${host}.`;
-    }
-    return `${msg} Verify the username, key, and/or password for ${host}.`;
-  }
-  return msg;
-}
-
-/**
- * My hosts (docs/personal-vault.md): connection stats + TOFU host-key pin on
- * the owner's PersonalHost row. Best-effort — never breaks a live session.
- */
-function touchPersonalHost(sessionMeta, { status, error, hostKeyInfo } = {}) {
-  const { personalHostId, userId, orgId } = sessionMeta;
-  if (!personalHostId) return;
-  const where = { id: personalHostId, orgId, ownerId: userId };
-  const data = {
-    lastConnectedAt: new Date(),
-    lastStatus: status,
-    lastError: status === 'failed' ? (error ? String(error).slice(0, 500) : null) : null,
-    ...(status === 'connected' ? { connectCount: { increment: 1 } } : {}),
-  };
-  prisma.personalHost.updateMany({ where, data }).catch(() => {});
-  if (hostKeyInfo) {
-    prisma.personalHost
-      .updateMany({
-        where: { ...where, hostKeyFingerprint: null },
-        data: { hostKeyFingerprint: hostKeyInfo.fingerprint, hostKeyAlgorithm: hostKeyInfo.algorithm, hostKeyPinnedAt: new Date() },
-      })
-      .catch(() => {});
-  }
-}
-
-/**
  * @param {import('ws').WebSocket} ws
  * @param {import('http').IncomingMessage} req
  * @param {object} params
@@ -556,49 +511,28 @@ async function runSsh2Session(ws, req, { connect, pinServer, sessionMeta, rows, 
     });
     client = result.client;
   } catch (err) {
-    const humanMsg = humanizeConnectError(err, sessionMeta.authMethod, sessionMeta.targetHost);
+    const humanMsg = target.humanizeConnectError(err, sessionMeta.authMethod, sessionMeta.targetHost);
     sendError(ws, humanMsg);
     safeClose(ws, 1011, 'SSH connection failed');
-    if (sessionMeta.personalHostId) {
-      touchPersonalHost(sessionMeta, { status: 'failed', error: humanMsg });
-    } else if (sessionMeta.authMethod === 'quick_connect') {
-      quickConnectService
-        .recordHistory({
-          orgId: sessionMeta.orgId,
-          userId: sessionMeta.userId,
-          host: sessionMeta.targetHost,
-          port: sessionMeta.targetPort,
-          username: sessionMeta.targetUser,
-          authType: sessionMeta.quickConnectAuthType,
-          credentialId: sessionMeta.quickConnectCredentialId,
-          serverId: sessionMeta.quickConnectHistoryServerId,
-          sessionId: null,
-          status: 'failed',
-          error: humanMsg,
-        })
-        .catch(() => {});
-    }
+    target.recordConnectOutcome(sessionMeta, { status: 'failed', error: humanMsg });
     return;
   }
 
   // Host key verification / TOFU pinning.
-  let hostKeyStatus = connect.expectedFingerprint ? 'matched' : 'new';
-  if (pinServer && hostKeyInfo) {
-    try {
-      hostKeyStatus = await sshConnect.checkAndPinHostKey(pinServer, hostKeyInfo);
-    } catch (err) {
-      try { client.end(); } catch { /* ignore */ }
-      sendError(ws, err.message, { code: err.code });
-      safeClose(ws, 1008, 'Host key mismatch');
-      return;
-    }
+  let hostKeyStatus;
+  try {
+    hostKeyStatus = await target.verifyHostKey({ connect, pinServer, hostKeyInfo });
+  } catch (err) {
+    try { client.end(); } catch { /* ignore */ }
+    sendError(ws, err.message, { code: err.code });
+    safeClose(ws, 1008, 'Host key mismatch');
+    return;
   }
   if (hostKeyInfo) {
     sendControl(ws, { type: 'hostkey', fingerprint: hostKeyInfo.fingerprint, algorithm: hostKeyInfo.algorithm, status: hostKeyStatus });
   }
 
-  const clientIp =
-    req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || null;
+  const clientIp = target.clientIpOf(req);
   const userAgent = req.headers['user-agent'] || null;
 
   let session;
@@ -699,8 +633,10 @@ async function runSsh2Session(ws, req, { connect, pinServer, sessionMeta, rows, 
     }
 
     const recordingWriter = await openRecordingWriter(sessionId, orgId, { rows, cols });
+    const fileTransfer = await target.resolveFileTransfer(orgId, sessionMeta);
 
     hub.create({
+      kind: 'terminal',
       id: sessionId,
       orgId,
       userId,
@@ -721,8 +657,10 @@ async function runSsh2Session(ws, req, { connect, pinServer, sessionMeta, rows, 
           : null,
         label,
       },
-      connectSpec: buildConnectSpec(sessionMeta),
+      connectSpec: target.buildConnectSpec(sessionMeta),
       accessRequestExpiresAt: sessionMeta.accessRequestExpiresAt || null,
+      accessType: sessionMeta.accessType || 'SHELL',
+      fileTransfer,
     });
 
     hub.addSocket(sessionId, ws);
@@ -740,53 +678,8 @@ async function runSsh2Session(ws, req, { connect, pinServer, sessionMeta, rows, 
       label,
     });
 
-    if (sessionMeta.personalHostId) {
-      touchPersonalHost(sessionMeta, { status: 'connected', hostKeyInfo });
-    } else if (sessionMeta.authMethod === 'quick_connect') {
-      quickConnectService
-        .recordHistory({
-          orgId,
-          userId,
-          host: sessionMeta.targetHost,
-          port: sessionMeta.targetPort,
-          username: sessionMeta.targetUser,
-          authType: sessionMeta.quickConnectAuthType,
-          credentialId: sessionMeta.quickConnectCredentialId,
-          serverId: sessionMeta.quickConnectHistoryServerId,
-          sessionId,
-          status: 'connected',
-        })
-        .catch(() => {});
-    }
+    target.recordConnectOutcome(sessionMeta, { status: 'connected', sessionId, hostKeyInfo });
   });
-}
-
-/**
- * Build the hub's `connectSpec` (used by "Duplicate") from a runSsh2Session
- * sessionMeta. Quick Connect carries raw auth material — the hub encrypts it
- * at rest in memory; everything else is just IDs.
- */
-function buildConnectSpec(sessionMeta) {
-  if (sessionMeta.authMethod === 'quick_connect') {
-    return {
-      type: 'quick_connect',
-      host: sessionMeta.targetHost,
-      port: sessionMeta.targetPort,
-      username: sessionMeta.targetUser,
-      auth: sessionMeta.quickConnectRawAuth,
-      expectedHostKey: sessionMeta.quickConnectExpectedHostKey || null,
-      via: sessionMeta.personalHostId ? 'personal_host' : 'quick_connect',
-      personalHostId: sessionMeta.personalHostId || null,
-    };
-  }
-  if (sessionMeta.accessRequestId) {
-    return {
-      type: 'access_request',
-      requestId: sessionMeta.accessRequestId,
-      principal: sessionMeta.targetUser,
-    };
-  }
-  return null;
 }
 
 /**
@@ -879,32 +772,17 @@ async function handleConnection(ws, req) {
   // ── 3. Load user from DB — same liveness checks as middleware/auth.js:
   // a revoked/suspended/deactivated/deleted user, or a ticket minted before
   // the last "sign out everywhere" (sessionsValidFrom), must not be able to
-  // open (or keep) a shell. See docs — B-3 hardening.
-  const user = await prisma.user.findFirst({
-    where: { id: userId, orgId },
-    include: { assignedRole: { select: { id: true, key: true, isSystem: true, baseRole: true, permissions: true } } },
-  });
-  if (!user || user.status !== 'active') {
-    safeClose(ws, 4401, 'Session has been revoked');
+  // open (or keep) a shell. See docs — B-3 hardening. Permissions and
+  // customer scope are DB-authoritative and re-derived here (a WebSocket
+  // upgrade never passes through Express middleware; scope may have been
+  // narrowed after the ticket was minted — spec §4.2 #24).
+  let caller;
+  try {
+    caller = await target.loadLiveCaller({ userId, orgId, issuedAt: ticketPayload.issuedAt });
+  } catch (err) {
+    safeClose(ws, err.wsCode || 4401, err.message);
     return;
   }
-  if (
-    user.sessionsValidFrom &&
-    typeof ticketPayload.issuedAt === 'number' &&
-    ticketPayload.issuedAt < user.sessionsValidFrom.getTime()
-  ) {
-    safeClose(ws, 4401, 'Session has been revoked');
-    return;
-  }
-
-  // DB-authoritative, matches middleware/auth.js
-  const role = user.role;
-  const permissions = new Set(permissionsForUser(user));
-  // Customer scope, resolved the same way middleware/auth.js does for HTTP —
-  // a WebSocket upgrade never passes through Express middleware, so redeeming
-  // a ticket has to re-derive it here. Scope may have been narrowed after the
-  // ticket was minted; this is the redemption-side check (spec §4.2 #24).
-  const scope = await resolveScope(user);
 
   // ── Reattach path — WS re-joins a live hub session ─────────────────────
   if (attachSessionId) {
@@ -927,196 +805,38 @@ async function handleConnection(ws, req) {
     return;
   }
 
-  // ── Quick Connect path (ticket) — ssh2, ad-hoc auth, no saved server ───
-  if (ticket) {
-    let connect;
-    try {
-      connect = await quickConnectService.consumeTicket(ticket, { userId, orgId });
-    } catch (err) {
-      safeClose(ws, 1008, err.message || 'Invalid Quick Connect ticket');
-      return;
-    }
-
-    // If this host matches a saved server, link the session to it and pin/
-    // verify against its host key. assertNotProdHost already refused prod
-    // hosts at ticket-creation time, so any match here is guaranteed non-prod.
-    // `connect.host` is the resolved IP (what we actually connect to);
-    // `connect.displayHost` is the original hostname/IP the user typed —
-    // match against both so a saved server keyed by hostname still links.
-    const displayHost = connect.displayHost || connect.host;
-    const matchedServer = await prisma.server.findFirst({
-      where: {
-        orgId,
-        OR: [
-          { ipAddress: connect.host },
-          { ipAddress: displayHost },
-          { hostname: { equals: displayHost, mode: 'insensitive' } },
-        ],
-      },
-    });
-
-    // Quick Connect history's `serverId` is a slightly stricter match than
-    // the pinning lookup above (host+port, non-prod) — it's a soft link for
-    // display only, not the actual Session.serverId.
-    const historyServerId =
-      matchedServer && matchedServer.port === connect.port && matchedServer.environment !== 'prod'
-        ? matchedServer.id
-        : null;
-
-    await runSsh2Session(ws, req, {
-      connect,
-      pinServer: matchedServer || null,
-      sessionMeta: {
-        orgId,
-        userId,
-        serverId: matchedServer?.id || null,
-        accessRequestId: null,
-        authMethod: 'quick_connect',
-        targetHost: displayHost,
-        targetPort: connect.port,
-        targetUser: connect.username,
-        quickConnectAuthType: connect.authType,
-        quickConnectCredentialId: connect.credentialId || null,
-        quickConnectHistoryServerId: historyServerId,
-        // Kept only long enough for runSsh2Session to hand it to the hub
-        // (encrypted at rest there) — for the "Duplicate" flow. Never logged.
-        quickConnectRawAuth: connect.rawAuth,
-        quickConnectExpectedHostKey: connect.expectedHostKey || null,
-        personalHostId: connect.personalHostId || null,
-      },
-      rows,
-      cols,
-    });
-    return;
-  }
-
-  // ── 4. Validate access request ────────────────────────────────────────
-  let accessRequest;
+  // ── 4. Resolve the target (connectionTarget.js, shared with Files
+  // sessions): Quick Connect ticket, or an approved access request of the
+  // caller's own on an in-scope server (Keystore identity or an ephemeral
+  // CA certificate). Files-only requests are refused here (4403).
+  let resolved;
   try {
-    accessRequest = await accessRequestService.getById({
-      requestId,
-      orgId,
-      callerId: userId,
-      callerPermissions: permissions,
-    });
-  } catch (err) {
-    safeClose(ws, 1008, err.message || 'Access request not found');
-    return;
-  }
-
-  // Sessions are per user: only the person who requested (and was granted)
-  // access may open a terminal with it. Admins/reviewers can *view* any
-  // request in their org, but must not be able to use someone else's
-  // approval (credential-mode servers would otherwise connect with the
-  // server's Keystore identity as the admin/reviewer).
-  if (accessRequest.requesterId !== userId) {
-    safeClose(ws, 1008, 'Only the requester can open a session with this access request');
-    return;
-  }
-  if (accessRequest.status !== 'APPROVED') {
-    safeClose(ws, 1008, `Access request is not approved (status: ${accessRequest.status})`);
-    return;
-  }
-  if (!accessRequest.expiresAt || accessRequest.expiresAt <= new Date()) {
-    safeClose(ws, 1008, 'Access request has expired');
-    return;
-  }
-
-  // ── 4b. Credential-mode (Keystore) server — ssh2 with the server's identity ─
-  const fullServer = await prisma.server.findFirst({
-    where: { id: accessRequest.serverId, orgId },
-    include: { credential: { include: { sshKey: true } } },
-  });
-  // A server outside the caller's customer scope is indistinguishable from one
-  // that does not exist — same message, same close code, even though a valid
-  // access request names it.
-  if (!fullServer || !inScopeServer(scope, fullServer)) {
-    safeClose(ws, 1008, 'Server not found');
-    return;
-  }
-
-  if (fullServer.authMode === 'credential') {
-    let connectOpts;
-    try {
-      connectOpts = await sshConnect.resolveServerAuth(fullServer);
-    } catch (err) {
-      safeClose(ws, 1011, err.message || 'Failed to resolve server identity');
-      return;
-    }
-    await runSsh2Session(ws, req, {
-      connect: connectOpts,
-      pinServer: fullServer,
-      sessionMeta: {
-        orgId,
-        userId,
-        serverId: fullServer.id,
-        accessRequestId: requestId,
-        authMethod: 'credential',
-        targetHost: connectOpts.host,
-        targetPort: connectOpts.port,
-        targetUser: connectOpts.username,
-        accessRequestExpiresAt: accessRequest.expiresAt,
-      },
-      rows,
-      cols,
-      credentialIdToBump: fullServer.credentialId,
-    });
-    return;
-  }
-
-  // ── 5. Generate ephemeral SSH credentials (certificate-mode servers) ──
-  let credentials;
-  try {
-    credentials = await accessRequestService.generateSshCredentials({
-      requestId,
-      callerId: userId,
-      callerRole: role,
-      callerPermissions: permissions,
-      principalOverride,
-    });
-  } catch (err) {
-    logger.error('terminalService: credential generation failed', {
-      requestId,
+    resolved = await target.resolveTarget({
+      purpose: 'terminal',
       userId,
-      error: err.message,
+      orgId,
+      role: caller.role,
+      permissions: caller.permissions,
+      scope: caller.scope,
+      requestId,
+      principal: principalOverride,
+      ticket,
     });
-    safeClose(ws, 1011, 'Failed to generate SSH credentials');
-    return;
+  } catch (err) {
+    if (err instanceof target.ConnectError) {
+      safeClose(ws, err.wsCode, err.message);
+      return;
+    }
+    throw err;
   }
-
-  // Use the IP address for the actual TCP connect — the container running the
-  // backend may not resolve arbitrary hostnames.
-  const connectHost = credentials.address || credentials.hostname;
-  const privateKeyText = credentials.privateKey;
-  const certificateText = credentials.certificate;
-  // Drop the reference on the credentials object — best-effort; see
-  // sshConnect.js header for why a JS string can't truly be zeroed.
-  credentials.privateKey = null;
 
   await runSsh2Session(ws, req, {
-    connect: {
-      host: connectHost,
-      port: credentials.port,
-      username: credentials.username,
-      privateKey: privateKeyText,
-      certificate: certificateText,
-    },
-    pinServer: fullServer,
-    sessionMeta: {
-      orgId,
-      userId,
-      serverId: accessRequest.serverId,
-      certificateId: accessRequest.certificateId ?? null,
-      accessRequestId: requestId,
-      authMethod: 'certificate',
-      principal: principalOverride || null,
-      targetHost: connectHost,
-      targetPort: credentials.port,
-      targetUser: credentials.username,
-      accessRequestExpiresAt: accessRequest.expiresAt,
-    },
+    connect: resolved.connect,
+    pinServer: resolved.pinServer,
+    sessionMeta: resolved.sessionMeta,
     rows,
     cols,
+    ...(resolved.credentialIdToBump ? { credentialIdToBump: resolved.credentialIdToBump } : {}),
   });
 }
 
@@ -1132,7 +852,7 @@ async function handleConnection(ws, req) {
  * 'server_restart', so audit/Sessions pages stop showing them as live and
  * the workspace can explain what happened and offer recovery.
  *
- * Only SSH rows: RDP (guacamole) sessions are not tracked by the hub.
+ * Only SSH and SFTP (Files) rows: RDP (guacamole) sessions are not tracked by the hub.
  * Assumes a single backend process (same documented limitation as the hub).
  *
  * @param {object} [opts]
@@ -1141,7 +861,7 @@ async function handleConnection(ws, req) {
  */
 export async function reconcileOrphanedSessions({ orgId } = {}) {
   const orphaned = await prisma.session.findMany({
-    where: { status: 'ACTIVE', sessionType: 'SSH', ...(orgId ? { orgId } : {}) },
+    where: { status: 'ACTIVE', sessionType: { in: ['SSH', 'SFTP'] }, ...(orgId ? { orgId } : {}) },
     select: { id: true },
   });
   let closed = 0;
@@ -1154,7 +874,7 @@ export async function reconcileOrphanedSessions({ orgId } = {}) {
       logger.warn('terminalService: failed to close orphaned session', { sessionId: id, error: err.message });
     }
   }
-  if (closed) logger.info(`terminalService: closed ${closed} SSH session(s) left open by a previous run`);
+  if (closed) logger.info(`terminalService: closed ${closed} SSH/SFTP session(s) left open by a previous run`);
   return closed;
 }
 
@@ -1288,6 +1008,88 @@ export async function endAllSessionsForUser(orgId, userId, reason = 'revoked') {
   return ended;
 }
 
+/**
+ * Customer scope changed (a user's own scope, a group's scope, or a group
+ * membership that fed it): end those users' live sessions — terminals,
+ * Files sessions and RDP — the same way a role change does, since an open
+ * session was only scope-checked when it was opened. Best-effort, never
+ * throws.
+ *
+ * @param {string} orgId
+ * @param {string[]} userIds
+ * @returns {Promise<number>} sessions ended
+ */
+export async function endSessionsForScopeChange(orgId, userIds) {
+  let ended = 0;
+  for (const userId of new Set(userIds || [])) {
+    ended += await endAllSessionsForUser(orgId, userId, 'scope_changed');
+  }
+  return ended;
+}
+
+/**
+ * Servers moved to another customer: a live session on them was only
+ * scope-checked when it was opened, so end the sessions (terminal, Files and
+ * RDP) of every user who can no longer see the server under its new
+ * customer. Users whose scope still covers it (unscoped admins, or scoped
+ * users who also have the new customer) keep theirs. Best-effort, never
+ * throws.
+ *
+ * @param {string} orgId
+ * @param {string[]} serverIds - servers whose customer just changed
+ * @returns {Promise<number>} sessions ended
+ */
+export async function endSessionsForServerMove(orgId, serverIds) {
+  const ids = [...new Set(serverIds || [])];
+  if (!ids.length) return 0;
+  let ended = 0;
+  try {
+    const [servers, sessions] = await Promise.all([
+      prisma.server.findMany({ where: { orgId, id: { in: ids } }, select: { id: true, customerId: true } }),
+      prisma.session.findMany({
+        where: { orgId, status: 'ACTIVE', serverId: { in: ids } },
+        select: { id: true, userId: true, serverId: true, sessionType: true },
+      }),
+    ]);
+    const serverById = new Map(servers.map((sv) => [sv.id, sv]));
+    const scopeByUser = new Map();
+    for (const sess of sessions) {
+      if (!scopeByUser.has(sess.userId)) {
+        const user = await prisma.user.findFirst({
+          where: { id: sess.userId, orgId },
+          select: { id: true, role: true, accessScope: true },
+        });
+        scopeByUser.set(sess.userId, user ? await resolveScope(user) : null);
+      }
+      const scope = scopeByUser.get(sess.userId);
+      // A deleted user (null scope) has no business keeping a session either.
+      if (scope && target.inScopeServer(scope, serverById.get(sess.serverId))) continue;
+      try {
+        if (hub.has(sess.id)) {
+          if (await hub.end(sess.id, 'scope_changed')) ended += 1;
+          continue;
+        }
+        const conn = rdpConnBySession.get(sess.id);
+        if (conn) {
+          rdpConnBySession.delete(sess.id);
+          rdpSessionByConn.forEach((sid, connId) => {
+            if (sid === sess.id) rdpSessionByConn.delete(connId);
+          });
+          try { conn.close(); } catch { /* ignore */ }
+        }
+        await sessionService.end(sess.id, { status: 'TERMINATED', metadataPatch: { endReason: 'scope_changed' } });
+        ended += 1;
+      } catch (err) {
+        logger.warn('terminalService: endSessionsForServerMove: failed to end session', { sessionId: sess.id, error: err.message });
+      }
+    }
+  } catch (err) {
+    logger.warn('terminalService: endSessionsForServerMove failed', { orgId, error: err.message });
+  }
+  if (ended) logger.info('terminalService: ended sessions after server move', { orgId, servers: ids.length, count: ended });
+  return ended;
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -1312,4 +1114,12 @@ function safeClose(ws, code, reason) {
   }
 }
 
-export default { attachWebSocketServer, terminateSession, terminateActiveSessionsFor, endAllSessionsForUser, reconcileOrphanedSessions };
+export default {
+  attachWebSocketServer,
+  terminateSession,
+  terminateActiveSessionsFor,
+  endAllSessionsForUser,
+  endSessionsForScopeChange,
+  endSessionsForServerMove,
+  reconcileOrphanedSessions,
+};

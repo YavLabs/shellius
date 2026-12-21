@@ -4,6 +4,9 @@ import { Terminal, Download, Copy, Check, AlertTriangle, ExternalLink, Monitor, 
 import { getSshCredentials, getRdpCredentials } from '@/services/accessRequestService';
 import { formatDateTime } from '@/utils/time';
 import { createZip } from '@/utils/zip';
+import { isPrivateIP } from '@/utils/network';
+import { buildCredentialReadme } from '@/lib/fileTransferHelp';
+import TransferFilesHelp from './TransferFilesHelp';
 
 function useCountdown(targetDate) {
   const [label, setLabel] = useState('');
@@ -106,18 +109,16 @@ function CredentialDownload({ request }) {
         creds.connectCommand ||
         `ssh -i id_ed25519 -o CertificateFile=id_ed25519-cert.pub ${creds.username}@${host} -p ${creds.port}`;
 
-      const readme =
-        'Shellius — temporary SSH access\n' +
-        '================================\n\n' +
-        `Server:   ${creds.hostname || host}${creds.address ? ` (${creds.address})` : ''}\n` +
-        `User:     ${creds.username || ''}\n` +
-        `Port:     ${creds.port || 22}\n` +
-        (creds.expiresAt ? `Expires:  ${new Date(creds.expiresAt).toLocaleString()}\n` : '') +
-        '\nUnzip this archive, then from inside the folder run:\n\n' +
-        '  Linux/macOS:  chmod 600 id_ed25519 && bash connect.sh\n' +
-        `  Manual:       ${connectCmd}\n\n` +
-        'The private key is short-lived and tied to this access request. It\n' +
-        'cannot be downloaded again.\n';
+      // Same text as the "Transfer files" section below, plus connect help.
+      const readme = buildCredentialReadme({
+        serverLabel: `${creds.hostname || host}${creds.address ? ` (${creds.address})` : ''}`,
+        username: creds.username || '',
+        host,
+        port: creds.port || 22,
+        expiresAt: creds.expiresAt,
+        connectCommand: connectCmd,
+        privateAddress: isPrivateIP(host),
+      });
 
       const connectSh =
         '#!/usr/bin/env bash\n' +
@@ -260,6 +261,23 @@ function CredentialDownload({ request }) {
             <CopyButton text={sshCreds.connectCommand} />
           </div>
         </div>
+      )}
+
+      {/* File transfer help, once we know the user / address / port. */}
+      {protocol === 'SSH' && sshCreds && (
+        <TransferFilesHelp
+          username={sshCreds.username || ''}
+          host={sshCreds.address || sshCreds.hostname || 'server'}
+          port={sshCreds.port || 22}
+          expiresAt={sshCreds.expiresAt || request.expiresAt}
+          CopyButton={CopyButton}
+        />
+      )}
+      {protocol === 'SSH' && !sshCreds && (
+        <p className="text-xs text-muted-foreground">
+          Need to copy files? Use the Files panel in the web terminal, or download the key to get sftp, scp
+          and WinSCP instructions.
+        </p>
       )}
 
       {error && (

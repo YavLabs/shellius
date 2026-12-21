@@ -247,6 +247,100 @@ export async function updateAccessSettings(orgId, data) {
   return getAccessSettings(orgId);
 }
 
+// ---------------------------------------------------------------------------
+// File transfer (web terminal Files panel, docs/plans/2.2.0-file-transfer.md)
+//
+// Organization.settings.fileTransfer. Every key falls back to the default
+// below when absent, so an org that never opened the settings card behaves
+// exactly like a fresh install. `enabled: false` is the org kill switch: it
+// is read on every file call (services/sftpService.js), not only at approval
+// time, so turning it off stops transfers on sessions that are already open.
+// ---------------------------------------------------------------------------
+
+const MIB = 1024 * 1024;
+
+export const FILE_TRANSFER_DEFAULTS = Object.freeze({
+  enabled: true,
+  maxBytes: 10 * 1024 * MIB, // 10 GiB
+  chunkBytes: 16 * MIB,
+  defaultMode: 'DOWNLOAD_ONLY',
+  quickConnectMode: 'DOWNLOAD_ONLY',
+  zipMaxFiles: 50000,
+  // Files page sessions (2.2.0) end after this many minutes with no file
+  // activity (any file API call or the page's keep-alive resets it).
+  filesIdleMinutes: 30,
+});
+
+export const FILES_IDLE_MINUTES_MIN = 5;
+export const FILES_IDLE_MINUTES_MAX = 480;
+
+// Chunks must stay well under Cloudflare's 100 MB request-body cap, and a
+// tiny chunk size would turn one upload into tens of thousands of requests.
+export const FILE_TRANSFER_CHUNK_MIN = 1 * MIB;
+export const FILE_TRANSFER_CHUNK_MAX = 90 * MIB;
+
+// Modes an org setting may hold. UPLOAD_ON_REQUEST only means something on a
+// policy (it needs an access request to ask), so it is not offered here.
+export const FILE_TRANSFER_SETTING_MODES = ['DISABLED', 'DOWNLOAD_ONLY', 'FULL'];
+
+function clampInt(value, min, max, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(n)));
+}
+
+/** Normalized file-transfer settings from a raw Organization.settings value. */
+export function fileTransferSettingsFromSettings(settings) {
+  const raw =
+    settings && typeof settings === 'object' && settings.fileTransfer && typeof settings.fileTransfer === 'object'
+      ? settings.fileTransfer
+      : {};
+  const d = FILE_TRANSFER_DEFAULTS;
+  return {
+    enabled: raw.enabled !== false,
+    maxBytes: clampInt(raw.maxBytes, 1, Number.MAX_SAFE_INTEGER, d.maxBytes),
+    chunkBytes: clampInt(raw.chunkBytes ?? d.chunkBytes, FILE_TRANSFER_CHUNK_MIN, FILE_TRANSFER_CHUNK_MAX, d.chunkBytes),
+    defaultMode: FILE_TRANSFER_SETTING_MODES.includes(raw.defaultMode) ? raw.defaultMode : d.defaultMode,
+    quickConnectMode: FILE_TRANSFER_SETTING_MODES.includes(raw.quickConnectMode) ? raw.quickConnectMode : d.quickConnectMode,
+    zipMaxFiles: clampInt(raw.zipMaxFiles, 1, 10_000_000, d.zipMaxFiles),
+    filesIdleMinutes: clampInt(raw.filesIdleMinutes ?? d.filesIdleMinutes, FILES_IDLE_MINUTES_MIN, FILES_IDLE_MINUTES_MAX, d.filesIdleMinutes),
+  };
+}
+
+/** @returns {Promise<{enabled:boolean,maxBytes:number,chunkBytes:number,defaultMode:string,quickConnectMode:string,zipMaxFiles:number,filesIdleMinutes:number}>} */
+export async function getFileTransferSettings(orgId) {
+  const org = await prisma.organization.findUnique({ where: { id: orgId }, select: { settings: true } });
+  if (!org) throw new ApiError(404, 'Organization not found');
+  return fileTransferSettingsFromSettings(org.settings);
+}
+
+/**
+ * Merge a (partial) settings object into Organization.settings.fileTransfer.
+ * Values are validated by the route's Joi schema; chunkBytes is clamped here
+ * as well so a direct service caller can't store an unusable chunk size.
+ */
+export async function updateFileTransferSettings(orgId, data) {
+  const org = await prisma.organization.findUnique({ where: { id: orgId }, select: { settings: true } });
+  if (!org) throw new ApiError(404, 'Organization not found');
+  const current = org.settings && typeof org.settings === 'object' ? org.settings : {};
+  const merged = { ...fileTransferSettingsFromSettings(current) };
+  for (const key of Object.keys(FILE_TRANSFER_DEFAULTS)) {
+    if (data[key] !== undefined) merged[key] = data[key];
+  }
+  const next = fileTransferSettingsFromSettings({ fileTransfer: merged });
+  await prisma.organization.update({
+    where: { id: orgId },
+    data: { settings: { ...current, fileTransfer: next } },
+  });
+  logger.info('orgService.updateFileTransferSettings: file transfer settings updated', {
+    orgId,
+    enabled: next.enabled,
+    defaultMode: next.defaultMode,
+    quickConnectMode: next.quickConnectMode,
+  });
+  return next;
+}
+
 /**
  * Get an organization by id.
  *
