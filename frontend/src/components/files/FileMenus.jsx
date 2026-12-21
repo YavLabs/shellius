@@ -8,6 +8,7 @@ import {
   FolderPlus,
   FolderUp,
   Info,
+  Lock,
   MoreHorizontal,
   Pencil,
   RefreshCw,
@@ -51,7 +52,12 @@ export function MenuGroups({ groups, onSelect, variant = 'context' }) {
   const Item = variant === 'context' ? ContextMenuItem : DropdownMenuItem;
   const Separator = variant === 'context' ? ContextMenuSeparator : DropdownMenuSeparator;
   const Shortcut = variant === 'context' ? ContextMenuShortcut : DropdownMenuShortcut;
-  return groups.map((group, gi) => (
+  // A reason shared by several disabled items (e.g. "Download only: …") is
+  // said once under the menu instead of under every item.
+  const counts = new Map();
+  groups.flat().forEach((it) => !it.enabled && it.reason && counts.set(it.reason, (counts.get(it.reason) || 0) + 1));
+  const shared = [...counts].filter(([, n]) => n > 1).map(([r]) => r);
+  const items = groups.map((group, gi) => (
     <Fragment key={gi}>
       {gi > 0 && <Separator />}
       {group.map((it) => {
@@ -67,7 +73,7 @@ export function MenuGroups({ groups, onSelect, variant = 'context' }) {
             {Icon && <Icon className="mr-2 mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
             <span className="min-w-0 flex-1">
               {it.label}
-              {!it.enabled && it.reason && (
+              {!it.enabled && it.reason && !shared.includes(it.reason) && (
                 <span className="mt-0.5 block max-w-[15rem] text-[11px] leading-4 text-muted-foreground">{it.reason}</span>
               )}
             </span>
@@ -77,6 +83,17 @@ export function MenuGroups({ groups, onSelect, variant = 'context' }) {
       })}
     </Fragment>
   ));
+  return (
+    <>
+      {items}
+      {shared.map((reason) => (
+        <p key={reason} className="flex max-w-[15rem] items-start gap-1.5 px-2 pb-1 pt-2 text-[11px] leading-4 text-muted-foreground">
+          <Lock className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+          {reason}
+        </p>
+      ))}
+    </>
+  );
 }
 
 /**

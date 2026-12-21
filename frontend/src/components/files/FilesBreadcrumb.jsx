@@ -14,9 +14,15 @@ function FilesBreadcrumb({ serverLabel, path, home, onNavigate, dropDir, dropEna
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(path || '');
   const inputRef = useRef(null);
+  const listRef = useRef(null);
 
   useEffect(() => {
     if (!editing) setDraft(path || '');
+  }, [path, editing]);
+  // Long paths scroll; keep the current folder (the end) in view.
+  useEffect(() => {
+    const el = listRef.current;
+    if (el) el.scrollLeft = el.scrollWidth;
   }, [path, editing]);
   useEffect(() => {
     if (editing) inputRef.current?.select();
@@ -65,8 +71,8 @@ function FilesBreadcrumb({ serverLabel, path, home, onNavigate, dropDir, dropEna
     );
 
   return (
-    <nav aria-label="Folder path" className="flex min-w-0 flex-1 items-center gap-1">
-      <ol className="no-scrollbar flex min-w-0 items-center overflow-x-auto">
+    <nav aria-label="Folder path" className="flex min-w-[14rem] flex-1 basis-[20rem] items-center gap-1">
+      <ol ref={listRef} className="no-scrollbar flex min-w-0 items-center overflow-x-auto">
         <li className="flex shrink-0 items-center">
           <button
             type="button"

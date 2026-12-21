@@ -121,7 +121,7 @@ function DetailsPane({ entries, folder, transfers = [], onClose }) {
           <ul className="space-y-1.5">
             {transfers.slice(0, 20).map((t) => (
               <li key={t.id} className="text-xs">
-                <span className="text-foreground">{transferActionLabel(t.action)}</span>{' '}
+                <span className="text-foreground">{t.label || transferActionLabel(t.action)}</span>{' '}
                 <span className="break-all font-mono text-[11px] text-muted-foreground">{t.path}</span>
                 <span className="block text-[11px] text-muted-foreground">
                   {relativeTime(t.at)}

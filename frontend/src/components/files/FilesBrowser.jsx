@@ -254,7 +254,7 @@ function FilesBrowser({
       const movedFrom = paths.filter((p) => !failedPaths.has(p));
       refresh();
       if (movedFrom.length) {
-        movedFrom.forEach((p) => recordTransfer({ action: 'session.file.rename', path: `${p} → ${to}` }));
+        movedFrom.forEach((p) => recordTransfer({ action: 'session.file.rename', label: 'Moved', path: `${p} → ${to}` }));
         const dest = to === '/' ? '/' : baseName(to);
         const what = movedFrom.length === 1 ? baseName(movedFrom[0]) : `${movedFrom.length} items`;
         const origin = parentPath(movedFrom[0]);
@@ -607,6 +607,7 @@ function FilesBrowser({
           allState={allState}
           onToggleAll={() => select((s) => toggleAll(s, order))}
           upRow={upRow}
+          compact={detailsOpen}
         />
       );
 

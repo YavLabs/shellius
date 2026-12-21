@@ -31,7 +31,10 @@ function SortHeader({ label, sortKey, sort, onSort, className }) {
  * Pure presentation: selection, keyboard, drag-and-drop and menus are
  * handled by the parent through `item` (see FilesContent).
  */
-function FileListView({ entries, item, sort, onSort, allState, onToggleAll, upRow }) {
+function FileListView({ entries, item, sort, onSort, allState, onToggleAll, upRow, compact = false }) {
+  // `compact` (details pane open): the name keeps its room, Type and Perms go.
+  const typeCls = compact ? 'hidden' : 'max-xl:hidden';
+  const permCls = compact ? 'hidden' : 'max-lg:hidden';
   return (
     <table role="grid" aria-multiselectable="true" aria-label="Files" aria-rowcount={entries.length + (upRow ? 1 : 0)} className="w-full table-fixed border-collapse text-sm">
       <thead className="sticky top-0 z-[1]">
@@ -50,8 +53,8 @@ function FileListView({ entries, item, sort, onSort, allState, onToggleAll, upRo
           <SortHeader label="Name" sortKey="name" sort={sort} onSort={onSort} />
           <SortHeader label="Size" sortKey="size" sort={sort} onSort={onSort} className="w-24 text-right max-sm:hidden" />
           <SortHeader label="Modified" sortKey="mtime" sort={sort} onSort={onSort} className="w-32 max-md:hidden" />
-          <SortHeader label="Type" sortKey="type" sort={sort} onSort={onSort} className="w-32 max-xl:hidden" />
-          <th scope="col" className={cn(TH, 'w-28 max-lg:hidden')}>
+          <SortHeader label="Type" sortKey="type" sort={sort} onSort={onSort} className={cn('w-32', typeCls)} />
+          <th scope="col" className={cn(TH, 'w-28', permCls)}>
             Perms
           </th>
           <th scope="col" className="w-10 px-2 py-2.5" aria-label="Actions" />
@@ -69,7 +72,7 @@ function FileListView({ entries, item, sort, onSort, allState, onToggleAll, upRo
             )}
           >
             <td className={TD} />
-            <td className={TD} colSpan={6}>
+            <td className={TD}>
               <button
                 type="button"
                 onClick={upRow.onOpen}
@@ -80,6 +83,13 @@ function FileListView({ entries, item, sort, onSort, allState, onToggleAll, upRo
                 <span className="font-mono">..</span>
               </button>
             </td>
+            {/* Same cells (and hide rules) as the header: a colSpan here would
+                add phantom columns under table-fixed when some are hidden. */}
+            <td className={cn(TD, 'max-sm:hidden')} />
+            <td className={cn(TD, 'max-md:hidden')} />
+            <td className={cn(TD, typeCls)} />
+            <td className={cn(TD, permCls)} />
+            <td className="px-2 py-1" />
           </tr>
         )}
         {entries.map((entry, idx) => {
@@ -117,8 +127,8 @@ function FileListView({ entries, item, sort, onSort, allState, onToggleAll, upRo
               <td className={cn(TD, 'truncate text-muted-foreground max-md:hidden')} title={entry.mtime ? formatDateTime(entry.mtime) : ''}>
                 {entry.mtime ? relativeTime(entry.mtime) : ''}
               </td>
-              <td className={cn(TD, 'truncate text-muted-foreground max-xl:hidden')}>{kindLabel(kind)}</td>
-              <td className={cn(TD, 'font-mono text-xs text-muted-foreground max-lg:hidden')} title={permissionString(entry.mode, entry.type)}>
+              <td className={cn(TD, 'truncate text-muted-foreground', typeCls)}>{kindLabel(kind)}</td>
+              <td className={cn(TD, 'font-mono text-xs text-muted-foreground', permCls)} title={permissionString(entry.mode, entry.type)}>
                 {entry.mode || ''}
               </td>
               <td className="px-2 py-1 align-middle">{p.menu}</td>

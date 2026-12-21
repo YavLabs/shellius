@@ -20,8 +20,8 @@ function DropOverlay({ state, currentDir }) {
     return (
       <div
         className={cn(
-          'pointer-events-none absolute inset-2 z-20 flex flex-col items-center justify-center gap-2 rounded-lg border-2 border-dashed text-center backdrop-blur-[1px]',
-          state.enabled ? 'border-primary bg-primary/5' : 'border-destructive/50 bg-destructive/5'
+          'pointer-events-none absolute inset-2 z-20 flex flex-col items-center justify-center gap-2 rounded-lg border-2 border-dashed bg-card/90 text-center backdrop-blur-sm',
+          state.enabled ? 'border-primary' : 'border-destructive/50'
         )}
       >
         {state.enabled ? <Upload className="h-7 w-7 text-primary" aria-hidden="true" /> : <Ban className="h-7 w-7 text-destructive" aria-hidden="true" />}
