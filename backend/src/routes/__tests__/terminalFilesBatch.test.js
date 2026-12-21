@@ -83,6 +83,18 @@ async function openSession(mode) {
 
 const api = (s) => `/api/terminal/sessions/${s.id}`;
 const auth = (r) => r.set('Authorization', `Bearer ${jwt}`);
+// Download audits are written when the response stream finishes, i.e. after
+// supertest already has the body. Poll instead of sleeping a fixed time: a
+// fixed 50 ms was flaky under a loaded full-suite run.
+async function waitForAudits(where, count = 1, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const rows = await prisma.auditLog.findMany({ where, orderBy: { createdAt: 'asc' } });
+    if (rows.length >= count || Date.now() > deadline) return rows;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
 const audits = (action, sessionId) =>
   prisma.auditLog.findMany({ where: { orgId: org.id, action, resourceId: sessionId }, orderBy: { createdAt: 'asc' } });
 
@@ -356,7 +368,7 @@ describe('download-ticket: several items as one zip', () => {
     );
     expect(names.some((n) => n.includes('not-selected'))).toBe(false);
     expect(zip.readAsText('proj-3-items/_shellius_skipped.txt')).toContain('pw\tsymbolic link (not followed)');
-    const row = (await audits('session.file.download_zip', s.id)).at(-1);
+    const row = (await waitForAudits({ orgId: org.id, action: 'session.file.download_zip', resourceId: s.id })).at(-1);
     expect(row.metadata).toMatchObject({ path: `${HOME}/proj`, itemCount: 3, fileCount: 3 });
 
     // Ticket IP pinning applies as for any ticket.

@@ -107,6 +107,18 @@ async function putChunk(s, uploadId, index, buf, hash = sha(buf)) {
     .send(buf);
 }
 
+// Download audits are written when the response stream finishes, i.e. after
+// supertest already has the body. Poll instead of sleeping a fixed time: a
+// fixed 50 ms was flaky under a loaded full-suite run.
+async function waitForAudits(where, count = 1, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const rows = await prisma.auditLog.findMany({ where, orderBy: { createdAt: 'asc' } });
+    if (rows.length >= count || Date.now() > deadline) return rows;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
 async function lastAudit(action, sessionId) {
   return prisma.auditLog.findFirst({ where: { orgId: org.id, action, resourceId: sessionId }, orderBy: { createdAt: 'desc' } });
 }
@@ -618,11 +630,7 @@ describe('downloads', () => {
 
     // Every whole-file GET is audited (full, stale If-Range, weak If-Range),
     // plus the first ranged one; the transfer is recorded once per ticket.
-    await new Promise((r) => setTimeout(r, 50));
-    const rows = await prisma.auditLog.findMany({
-      where: { orgId: org.id, action: 'session.file.download', resourceId: s.id },
-      orderBy: { createdAt: 'asc' },
-    });
+    const rows = await waitForAudits({ orgId: org.id, action: 'session.file.download', resourceId: s.id }, 4);
     expect(rows).toHaveLength(4);
     expect(rows.filter((r) => r.metadata.range)).toHaveLength(1);
     expect(rows[0].metadata).toMatchObject({ path: `${HOME}/r.bin`, size: content.length, bytesSent: content.length });
@@ -708,8 +716,7 @@ describe('downloads', () => {
       expect(names).not.toContain('logs/secret.key');
     }
 
-    await new Promise((r) => setTimeout(r, 50));
-    const row = await lastAudit('session.file.download_zip', s.id);
+    const row = (await waitForAudits({ orgId: org.id, action: 'session.file.download_zip', resourceId: s.id })).at(-1);
     expect(row.metadata).toMatchObject({ path: `${HOME}/logs`, fileCount: process.getuid?.() === 0 ? 5 : 4, skippedCount: process.getuid?.() === 0 ? 1 : 2 });
     await fsp.chmod(path.join(base, 'secret.key'), 0o600);
   });
@@ -1013,8 +1020,7 @@ describe('zip pre-walk is bounded and gated (#3)', () => {
     expect(s.sftp.calls.filter((c) => c === 'readdir').length).toBe(readdirs);
     // Each zip GET is a whole download: audited every time.
     await request(app).get(t.body.data.url).buffer(true).parse(binary);
-    await new Promise((r) => setTimeout(r, 50));
-    const rows = await prisma.auditLog.findMany({ where: { orgId: org.id, action: 'session.file.download_zip', resourceId: s.id } });
+    const rows = await waitForAudits({ orgId: org.id, action: 'session.file.download_zip', resourceId: s.id }, 2);
     expect(rows).toHaveLength(2);
     const session = await prisma.session.findUnique({ where: { id: s.id } });
     expect(session.metadata.fileTransfers).toHaveLength(1);
