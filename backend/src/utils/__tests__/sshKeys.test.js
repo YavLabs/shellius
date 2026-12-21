@@ -12,6 +12,7 @@
  * PPK fixture passphrase (test-only, not a real secret): "shellius-ppk-test"
  */
 
+import crypto from 'crypto';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
@@ -215,10 +216,32 @@ describe('normalizePrivateKey — PEM (PKCS#1 / SEC1 / PKCS#8)', () => {
     // ed25519 via PKCS#8 (genpkey)
     const edPath = path.join(tmpDir, 'pkcs8-ed25519.pem');
     await openssl(['genpkey', '-algorithm', 'ed25519', '-out', edPath]);
+    // Expected fingerprint, derived with openssl rather than ssh-keygen:
+    // OpenSSH only reads Ed25519 keys in PKCS#8 PEM from 9.7 on, so
+    // `ssh-keygen -y` fails with "invalid format" on Ubuntu 24.04 (9.6) and
+    // the test used to fail there for a reason that has nothing to do with
+    // Shellius. The DER SubjectPublicKeyInfo of an Ed25519 key ends with the
+    // 32-byte raw public key; wrap it in the OpenSSH wire format and hash it
+    // exactly as `ssh-keygen -l` does.
+    const { stdout: spki } = await execFileAsync('openssl', ['pkey', '-in', edPath, '-pubout', '-outform', 'DER'], {
+      encoding: 'buffer',
+    });
+    const sshString = (buf) => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(buf.length);
+      return Buffer.concat([len, buf]);
+    };
+    const blob = Buffer.concat([sshString(Buffer.from('ssh-ed25519')), sshString(spki.subarray(-32))]);
+    const edFingerprint = `SHA256:${crypto.createHash('sha256').update(blob).digest('base64').replace(/=+$/, '')}`;
+
+    // Where the local OpenSSH can read the key, it must agree too.
     const edPub = path.join(tmpDir, 'pkcs8-ed25519.pub');
-    const edOut = await execFileAsync('ssh-keygen', ['-y', '-f', edPath]);
-    await fs.writeFile(edPub, edOut.stdout);
-    const edFingerprint = await sshKeygenFingerprint(edPub);
+    const edOut = await execFileAsync('ssh-keygen', ['-y', '-f', edPath]).catch(() => null);
+    if (edOut) {
+      await fs.writeFile(edPub, edOut.stdout);
+      expect(await sshKeygenFingerprint(edPub)).toBe(edFingerprint);
+    }
+
     const edResult = await normalizePrivateKey({ privateKey: await fs.readFile(edPath, 'utf8') });
     expect(edResult.keyType).toBe('ed25519');
     expect(edResult.fingerprint).toBe(edFingerprint);
