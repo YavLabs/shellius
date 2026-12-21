@@ -80,6 +80,9 @@ type AccessRequest struct {
 	// FileTransferMode is the effective Files-panel mode set at approval:
 	// NONE | DOWNLOAD | FULL. Empty while PENDING and on older backends.
 	FileTransferMode string `json:"fileTransferMode"`
+	// AccessType is SHELL or FILES_ONLY (2.2.0+; empty on older backends,
+	// which means SHELL). FILES_ONLY certificates only allow SFTP.
+	AccessType string `json:"accessType"`
 	// Server is inlined when the backend supports it.
 	Server *AccessRequestServer `json:"server,omitempty"`
 }
@@ -119,7 +122,26 @@ type SshCreds struct {
 	// verifies the server against them before launching ssh/sftp/scp.
 	HostKeyFingerprint string `json:"hostKeyFingerprint,omitempty"`
 	HostKeyAlgorithm   string `json:"hostKeyAlgorithm,omitempty"`
+	// AccessType is FILES_ONLY when the certificate carries
+	// force-command=internal-sftp (2.2.0+): sftp/scp work, a shell does not.
+	AccessType string `json:"accessType,omitempty"`
 }
+
+// Access types (AccessRequest.AccessType, SshCreds.AccessType).
+const (
+	AccessTypeShell     = "SHELL"
+	AccessTypeFilesOnly = "FILES_ONLY"
+)
+
+// FilesOnlyMessage is the backend's refusal for a shell on files-only
+// access; the CLI says the same.
+const FilesOnlyMessage = "This access is files only — open it from Files"
+
+// IsFilesOnly reports whether the request only grants SFTP.
+func (r AccessRequest) IsFilesOnly() bool { return r.AccessType == AccessTypeFilesOnly }
+
+// IsFilesOnly reports whether these credentials only allow SFTP.
+func (c SshCreds) IsFilesOnly() bool { return c.AccessType == AccessTypeFilesOnly }
 
 // ConnectResult is returned by POST /api/access-requests/:id/connect.
 //
@@ -148,6 +170,11 @@ type AccessIntent struct {
 	// DISABLED | DOWNLOAD_ONLY | UPLOAD_ON_REQUEST | FULL. Empty on older
 	// backends. The request form offers "upload files" for the last two.
 	FileTransfer string `json:"fileTransfer"`
+	// AccessType of the active request, if any (2.2.0+).
+	AccessType string `json:"accessType"`
+	// FilesOnlyForced: the matched policy makes every request here files
+	// only (2.2.0+; false on older backends).
+	FilesOnlyForced bool `json:"filesOnlyForced"`
 }
 
 // File-transfer policy values carried on AccessIntent.FileTransfer.
@@ -612,6 +639,8 @@ type SubmitRequest struct {
 	Protocol    string // SSH (default) | RDP
 	// FileUploadRequested asks for upload in the web Files panel (2.2.0+).
 	FileUploadRequested bool
+	// FilesOnly asks for SFTP-only access (accessType FILES_ONLY, 2.2.0+).
+	FilesOnly bool
 }
 
 // SubmitAccessRequestWithOptions creates a new access request.
@@ -633,6 +662,10 @@ func (c *Client) SubmitAccessRequestWithOptions(r SubmitRequest) (AccessRequest,
 	}
 	if r.FileUploadRequested {
 		body["fileUploadRequested"] = true
+	}
+	// Only sent when asked for, like fileUploadRequested.
+	if r.FilesOnly {
+		body["accessType"] = AccessTypeFilesOnly
 	}
 	var data struct {
 		AccessRequest AccessRequest `json:"accessRequest"`

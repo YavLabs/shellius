@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -394,5 +395,50 @@ func TestClampDuration(t *testing.T) {
 		if got := clampDuration(in); got != want {
 			t.Errorf("clampDuration(%v) = %d, want %d", in, got, want)
 		}
+	}
+}
+
+func TestAcquireFilesOnlySendsAccessTypeAndAcceptsFilesOnlyCreds(t *testing.T) {
+	f := newFake()
+	f.pollSeq = []string{"APPROVED"}
+	g, err := Acquire(context.Background(), testClient(t, f), Options{
+		HostQuery: "web-01", Reason: "copy the nightly export", FilesOnly: true, PollInterval: time.Millisecond,
+	}, &stubPrompter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.submitted[0]["accessType"] != "FILES_ONLY" {
+		t.Fatalf("accessType not sent with --files-only: %v", f.submitted[0])
+	}
+	if g.RequestID != "ar-new" {
+		t.Fatalf("request %q", g.RequestID)
+	}
+}
+
+func TestAcquireOmitsAccessTypeUnlessFilesOnly(t *testing.T) {
+	f := newFake()
+	f.pollSeq = []string{"APPROVED"}
+	if _, err := Acquire(context.Background(), testClient(t, f), Options{
+		HostQuery: "web-01", Reason: "copy the nightly export", PollInterval: time.Millisecond,
+	}, &stubPrompter{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := f.submitted[0]["accessType"]; present {
+		t.Fatalf("accessType sent without --files-only: %v", f.submitted[0])
+	}
+}
+
+func TestFlagsAcceptFilesOnly(t *testing.T) {
+	var cf commonFlags
+	fs := newFlagSet("sftp", SFTPUsage, io.Discard, &cf)
+	pos, err := parseInterspersed(fs, []string{"web-01", "--files-only", "--reason", "copy the nightly export"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cf.filesOnly || len(pos) != 1 || pos[0] != "web-01" {
+		t.Fatalf("filesOnly=%v pos=%v", cf.filesOnly, pos)
+	}
+	if !strings.Contains(SFTPUsage, "--files-only") || !strings.Contains(SCPUsage, "--files-only") {
+		t.Fatal("--files-only missing from help")
 	}
 }

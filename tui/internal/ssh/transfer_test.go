@@ -130,3 +130,14 @@ func TestWriteTempCredsKeyIsPrivate(t *testing.T) {
 		t.Fatalf("key mode = %v", fi.Mode().Perm())
 	}
 }
+
+func TestSCPArgsModeForcesSFTPForFilesOnly(t *testing.T) {
+	got := SCPArgsMode(Target{Host: "10.0.0.5", Port: 22, User: "ubuntu"}, "k", "c", true, true, "a", "ubuntu@10.0.0.5:/srv")
+	if got[0] != "-s" || got[1] != "-r" {
+		t.Fatalf("args = %q, want -s -r first", got)
+	}
+	if strings.Contains(strings.Join(SCPArgs(Target{Port: 22}, "k", "c", false, "a", "b"), " "), " -s") ||
+		SCPArgs(Target{Port: 22}, "k", "c", false, "a", "b")[0] == "-s" {
+		t.Fatal("-s passed for full access")
+	}
+}

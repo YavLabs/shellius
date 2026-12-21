@@ -684,6 +684,10 @@ func (m AppModel) connectFromAR(req api.AccessRequest) tea.Cmd {
 		host := hostFromRequest(req)
 		return m.connectRDP(req.ID, serverDisplayName(host))
 	}
+	// Refused before a certificate is even minted.
+	if req.IsFilesOnly() {
+		return func() tea.Msg { return appErrMsg{err: filesOnlyError()} }
+	}
 
 	return func() tea.Msg {
 		creds, err := client.GetSshCredentials(req.ID)
@@ -784,6 +788,11 @@ func webTerminalFallback(client *api.Client, requestID string, cause error) tea.
 	return openWebTerminalMsg{url: result.URL, requestID: requestID}
 }
 
+// filesOnlyError is the refusal for a shell on files-only access.
+func filesOnlyError() error {
+	return errors.New(api.FilesOnlyMessage + ".\nUse `shellius sftp <host>` / `shellius scp`, or the Files page in the Shellius web app.")
+}
+
 // sshConnectMsg carries credentials and the target host for the SSH connection.
 type sshConnectMsg struct {
 	creds api.SshCreds
@@ -821,6 +830,12 @@ func errorText(err error) string {
 // terminal to an SSH subprocess. It records a sessions state file while the
 // session is active so other shellius instances can observe it.
 func (m AppModel) execSSH(creds api.SshCreds, host api.Host) tea.Cmd {
+	// Files-only certificates force internal-sftp: no shell, so don't start
+	// one (sshd would only print an error). sftp/scp and the web Files page
+	// are the way in.
+	if creds.IsFilesOnly() {
+		return func() tea.Msg { return appErrMsg{err: filesOnlyError()} }
+	}
 	keyPath, certPath, cleanup, err := sshpkg.WriteTempCreds(creds)
 	if err != nil {
 		return func() tea.Msg {
