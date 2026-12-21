@@ -25,8 +25,11 @@ function RowMenu({ entry, canDownload, canModify, onDownload, onDownloadZip, onR
   const isDir = entry.type === 'dir';
   const hasDownload = canDownload && (entry.type === 'file' || isDir);
   if (!hasDownload && !canModify) return null;
+  // modal={false}: Rename and Delete open a Dialog from a menu item. A modal
+  // Radix menu that hands focus to a Dialog can leave `pointer-events: none`
+  // on <body> after the Dialog closes, freezing the whole page until reload.
   return (
-    <DropdownMenu>
+    <DropdownMenu modal={false}>
       <DropdownMenuTrigger asChild>
         <button
           type="button"

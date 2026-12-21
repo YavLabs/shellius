@@ -57,6 +57,7 @@ import { UNSCOPED } from '../src/lib/scope.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(__dirname, '..', '..');
 const AUTH_FILE = path.join(REPO, 'frontend', 'e2e', '.auth.ssh.json');
+const DOWNLOAD_ONLY_HOST = 'ssh-bravo';
 const KEYS_DIR = path.join(REPO, 'data', 'e2e-ssh');
 
 const EMAIL = 'e2e-ssh@shellius.test';
@@ -251,6 +252,9 @@ for (const server of servers) {
       approvedDuration: 7200,
       approvedAt: new Date(),
       expiresAt: new Date(Date.now() + 2 * 60 * 60 * 1000),
+      // file-transfer.spec.js: ssh-bravo is the download-only host, every
+      // other target may upload.
+      fileTransferMode: server.hostname === DOWNLOAD_ONLY_HOST ? 'DOWNLOAD' : 'FULL',
     },
     select: { id: true },
   });
@@ -260,7 +264,7 @@ for (const server of servers) {
 await fs.promises.mkdir(path.dirname(AUTH_FILE), { recursive: true });
 await fs.promises.writeFile(
   AUTH_FILE,
-  JSON.stringify({ email: EMAIL, password, sshUser: SSH_USER, servers }, null, 2),
+  JSON.stringify({ email: EMAIL, password, sshUser: SSH_USER, servers, fileTransfer: { downloadOnlyHost: DOWNLOAD_ONLY_HOST } }, null, 2),
   { mode: 0o600 }
 );
 

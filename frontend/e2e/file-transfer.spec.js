@@ -214,7 +214,7 @@ test.describe('file transfer in the Files panel', () => {
     const files = filesPanel(page);
     await files.open();
     await expect(files.panel).toContainText(`${auth.sshUser}@`);
-    await expect(files.panel.getByRole('button', { name: 'home' })).toBeVisible();
+    await expect(files.panel.getByRole('button', { name: 'home', exact: true })).toBeVisible();
     await files.expectListed(`${marker}.txt`);
   });
 
