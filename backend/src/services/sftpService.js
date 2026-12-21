@@ -1144,6 +1144,7 @@ export async function beginChunk(sessionId, owner, { uploadId, index, sha256 }) 
           if (writer) await writer.push(buf);
         }
         if (writer && received <= expectedLength) await writer.flush();
+        else if (writer) await writer.settle(); // oversize: nothing more is written, wait for what was
       } catch (err) {
         if (writer) await writer.settle();
         if (err instanceof ApiError) throw err;
