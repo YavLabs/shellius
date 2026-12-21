@@ -1,6 +1,7 @@
 import net from 'net';
 import prisma from '../config/db.js';
 import ApiError from '../utils/ApiError.js';
+import { assertLoginName } from '../utils/loginName.js';
 import { encrypt } from '../utils/crypto.js';
 import * as terminalService from './terminalService.js';
 import { serverScopeWhere, assertCustomerInScope } from '../lib/scope.js';
@@ -427,6 +428,7 @@ export async function createServer(orgId, customerId, data = {}, scope) {
   if (!customer) throw new ApiError(400, 'Customer not found in organization');
 
   if (!data.hostname) throw new ApiError(400, 'hostname is required');
+  assertLoginName(data.sshUser, 'sshUser');
   // dynamicIp servers resolve their address at connect time, so an ipAddress is
   // optional at create. If one is supplied it must still be valid. Static
   // servers require a valid IP.
@@ -467,6 +469,8 @@ export async function createServer(orgId, customerId, data = {}, scope) {
 export async function updateServer(orgId, serverId, data = {}, scope) {
   const existing = await prisma.server.findFirst({ where: { id: serverId, orgId, ...serverScopeWhere(scope) } });
   if (!existing) throw new ApiError(404, 'Server not found');
+  // Only when it is being changed: an existing odd value keeps working.
+  if (data.sshUser !== existing.sshUser) assertLoginName(data.sshUser, 'sshUser');
 
   const updateData = {};
   for (const key of Object.keys(data)) {
@@ -576,6 +580,7 @@ export async function bulkUpdate(orgId, serverIds, patch = {}, scope) {
   if (Object.keys(data).length === 0) {
     throw new ApiError(400, 'No updatable fields provided');
   }
+  assertLoginName(data.sshUser, 'sshUser');
   // If reassigning the customer, ensure it belongs to this org AND, for a
   // scoped caller, that the destination is a customer they can see — scope
   // must guard both where servers land and where they start.

@@ -1,5 +1,6 @@
 import prisma from '../config/db.js';
 import ApiError from '../utils/ApiError.js';
+import { assertLoginNames } from '../utils/loginName.js';
 import logger from '../utils/logger.js';
 import { canBypassProdApproval } from './orgService.js';
 import { permissionsForUser } from './roleService.js';
@@ -796,6 +797,7 @@ export async function create(orgId, data, scope = UNSCOPED) {
 
   if (!name) throw new ApiError(400, 'name is required');
   if (!effect) throw new ApiError(400, 'effect is required');
+  assertLoginNames(allowedPrincipals, 'allowedPrincipals');
   if (!maxSessionDuration || maxSessionDuration <= 0) {
     throw new ApiError(400, 'maxSessionDuration must be a positive integer');
   }
@@ -917,7 +919,15 @@ export async function update(orgId, id, data, scope = UNSCOPED) {
   if (targetEnvironments !== undefined) updateData.targetEnvironments = targetEnvironments;
   if (targetLabels !== undefined) updateData.targetLabels = targetLabels;
   if (targetServerIds !== undefined) updateData.targetServerIds = targetServerIds;
-  if (allowedPrincipals !== undefined) updateData.allowedPrincipals = allowedPrincipals;
+  if (allowedPrincipals !== undefined) {
+    // Names already on the policy keep working; new ones must be valid.
+    const kept = new Set(existing.allowedPrincipals || []);
+    assertLoginNames(
+      (Array.isArray(allowedPrincipals) ? allowedPrincipals : [allowedPrincipals]).filter((p) => !kept.has(p)),
+      'allowedPrincipals'
+    );
+    updateData.allowedPrincipals = allowedPrincipals;
+  }
   if (maxSessionDuration !== undefined) updateData.maxSessionDuration = maxSessionDuration;
   if (requireApproval !== undefined) updateData.requireApproval = requireApproval;
   if (autoApprove !== undefined) updateData.autoApprove = autoApprove;
