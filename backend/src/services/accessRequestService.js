@@ -23,7 +23,7 @@ import { encrypt, decrypt } from '../utils/crypto.js';
 import { renderTemplate } from '../email/index.js';
 import { TIERS } from '../config/permissions.js';
 import { canBypassProdApproval, isProdBypassEnabled, getFileTransferSettings } from './orgService.js';
-import { effectiveMode, policyFileTransfer } from './fileTransferRules.js';
+import { effectiveMode, policyFileTransfer, resolveAccessType, FILES_ONLY_CRITICAL_OPTIONS } from './fileTransferRules.js';
 import { usersWithPermission } from './roleService.js';
 import { UNSCOPED, isUnscoped, assertServerInScope, serverScopeWhere, relationScopeWhere } from '../lib/scope.js';
 import { endOfDayInclusive } from '../utils/dateRange.js';
@@ -81,13 +81,14 @@ export const UPLOAD_REQUESTED_NOTE =
   'Yes. Approve grants download only; choose "Approve with upload" to allow upload (a Full file-transfer policy always allows it).';
 
 /** The fields of the "new access request" chat message. */
-export function submittedChatFields({ requester, server, requestedPrincipal, reason, fileUploadRequested }) {
+export function submittedChatFields({ requester, server, requestedPrincipal, reason, fileUploadRequested, accessType }) {
   return [
     { label: 'Requester', value: requester.name },
     { label: 'Server', value: server.displayName || server.hostname },
     { label: 'Environment', value: server.environment },
     { label: 'Login as', value: requestedPrincipal },
     { label: 'Reason', value: reason },
+    ...(accessType === 'FILES_ONLY' ? [{ label: 'Access', value: 'Files only (SFTP, no shell)' }] : []),
     ...(fileUploadRequested ? [{ label: 'Upload requested', value: UPLOAD_REQUESTED_NOTE }] : []),
   ];
 }
@@ -115,6 +116,7 @@ async function sendApprovalEmails({ orgId, accessRequest, requester, server, rea
         reason,
         durationLabel,
         uploadRequested: !!accessRequest.fileUploadRequested,
+        accessType: accessRequest.accessType || 'SHELL',
         approveUrl: `${base}?intent=approve`,
         rejectUrl: `${base}?intent=reject`,
       });
@@ -252,6 +254,8 @@ const REQUEST_INCLUDE = {
  * @param {'SSH'|'RDP'} [params.protocol='SSH']
  * @param {boolean} [params.fileUploadRequested=false] - "I need to upload files";
  *   only widens the Files panel when the matched policy is UPLOAD_ON_REQUEST
+ * @param {'SHELL'|'FILES_ONLY'} [params.accessType='SHELL'] - "files only"
+ *   (SFTP, no shell); forced to FILES_ONLY when the matched policy has filesOnly
  * @returns {Promise<object>}
  */
 export async function submit({
@@ -263,6 +267,7 @@ export async function submit({
   requestedPrincipal,
   protocol = 'SSH',
   fileUploadRequested = false,
+  accessType: requestedAccessType = 'SHELL',
   callerRole,
   callerPermissions,
   scope = UNSCOPED,
@@ -363,6 +368,19 @@ export async function submit({
     requestedPrincipal: protocol === 'RDP' ? undefined : requestedPrincipal,
   });
 
+  // Files only (2.2.0): asked for, or forced by the matched policy. SFTP is an
+  // SSH thing — an RDP request can't be files-only, and a files-only policy
+  // never grants a desktop.
+  const accessType = resolveAccessType(requestedAccessType, { policyFilesOnly: !!policyResult.filesOnly });
+  if (protocol === 'RDP' && accessType === 'FILES_ONLY') {
+    if (policyResult.filesOnly) {
+      throw new ApiError(403, 'The policy for this server only allows file access (SFTP); RDP cannot be requested', {
+        code: 'FILES_ONLY_POLICY',
+      });
+    }
+    throw new ApiError(400, 'Files-only access is for SSH servers; it cannot be requested over RDP', { code: 'INVALID_ACCESS_TYPE' });
+  }
+
   const now = new Date();
   let requestData;
 
@@ -404,6 +422,7 @@ export async function submit({
         requestedPrincipal,
         protocol,
         fileUploadRequested: !!fileUploadRequested,
+        accessType,
         status: 'PENDING',
         reviewerId: approvers[0].id,
         approvers: { create: approvers.map((a) => ({ userId: a.id })) },
@@ -424,6 +443,7 @@ export async function submit({
       approverCount: approvers.length,
       approverPolicyId: approverPolicy?.id || null,
       fileUploadRequested: !!fileUploadRequested,
+      accessType,
     });
 
     // Notify every eligible approver (in-app + chat) and email a one-click
@@ -437,7 +457,7 @@ export async function submit({
         body: `${requester.name} is requesting ${protocol} access to ${server.displayName || server.hostname} (${server.environment}). Reason: ${reason}`,
         metadata: { accessRequestId: accessRequest.id, requesterId, serverId },
         chat: {
-          fields: submittedChatFields({ requester, server, requestedPrincipal, reason, fileUploadRequested }),
+          fields: submittedChatFields({ requester, server, requestedPrincipal, reason, fileUploadRequested, accessType }),
           url: `${config.frontendUrl}/access-requests?request=${accessRequest.id}`,
           context: {
             environment: server.environment,
@@ -445,6 +465,7 @@ export async function submit({
             accessRequestId: accessRequest.id,
             serverName: server.displayName || server.hostname,
             fileUploadRequested: !!fileUploadRequested,
+            accessType,
           },
         },
       });
@@ -508,6 +529,7 @@ export async function submit({
     expiresAt,
     fileUploadRequested: !!fileUploadRequested,
     fileTransferMode,
+    accessType,
   };
 
   const accessRequest = await prisma.accessRequest.create({
@@ -542,6 +564,7 @@ export async function submit({
       reason,
       fileUploadRequested: !!fileUploadRequested,
       fileTransferMode,
+      accessType,
     });
 
     logger.info('accessRequestService.submit: prod approval bypassed by role', {
@@ -607,6 +630,7 @@ export async function submit({
       policyId: policyResult.policyId,
       fileUploadRequested: !!fileUploadRequested,
       fileTransferMode,
+      accessType,
     });
 
     logger.info('accessRequestService.submit: request auto-approved', {
@@ -710,6 +734,11 @@ export async function review({ requestId, reviewerId, decision, approvedDuration
       reviewed: true,
       allowUpload,
     });
+    // A policy made files-only after this request was submitted still
+    // narrows it now; approval never widens files-only back to a shell.
+    const accessType = resolveAccessType(accessRequest.accessType, {
+      policyFilesOnly: !!policy?.filesOnly && accessRequest.protocol !== 'RDP',
+    });
 
     // Conditional update, not a plain one. The PENDING check above is a
     // separate round trip, so two decisions arriving together both passed it
@@ -729,6 +758,7 @@ export async function review({ requestId, reviewerId, decision, approvedDuration
         approvedAt: now,
         expiresAt,
         fileTransferMode,
+        accessType,
       },
     });
     if (claimed.count === 0) {
@@ -750,6 +780,7 @@ export async function review({ requestId, reviewerId, decision, approvedDuration
         environment: accessRequest.server?.environment ?? null,
         fileUploadRequested: accessRequest.fileUploadRequested,
         fileTransferMode,
+        accessType,
       }
     );
 
@@ -940,6 +971,14 @@ export async function generateSshCredentials({
     privateKeyBuf = Buffer.from(privateKeyRaw, 'utf8');
 
     // Sign public key with the org CA — ttl = time remaining on the access request
+    // Files only (2.2.0): force-command=internal-sftp and no extensions, so
+    // whoever holds this key — the web Files page or a native sftp/scp/WinSCP
+    // — gets SFTP and nothing else, enforced by the target's own sshd.
+    const filesOnly = accessRequest.accessType === 'FILES_ONLY';
+    const certOptions = filesOnly
+      ? { criticalOptions: { ...FILES_ONLY_CRITICAL_OPTIONS }, noExtensions: true }
+      : {};
+
     const { signedCert, serial, caKeyPairId } = await caService.signCertificate({
       orgId: accessRequest.orgId,
       publicKey: publicKeyRaw.trim(),
@@ -947,6 +986,7 @@ export async function generateSshCredentials({
       validitySeconds: remainingSeconds,
       certType: 'USER',
       keyId: `ar-${requestId}`,
+      ...certOptions,
     });
 
     // Persist Certificate row directly (bypass certificateService.issue to avoid
@@ -965,6 +1005,7 @@ export async function generateSshCredentials({
         signedCert,
         validAfter: now,
         validBefore,
+        ...(filesOnly ? { criticalOptions: { ...FILES_ONLY_CRITICAL_OPTIONS }, extensions: {} } : {}),
         status: 'ACTIVE',
         issuedToId: callerId,
         issuedForId: server.id,
@@ -983,7 +1024,13 @@ export async function generateSshCredentials({
       callerId,
       'access_request.ssh_credentials_generated',
       requestId,
-      { certId: certRow.id, principal: primaryPrincipal, principals: certPrincipals, remainingSeconds }
+      {
+        certId: certRow.id,
+        principal: primaryPrincipal,
+        principals: certPrincipals,
+        remainingSeconds,
+        accessType: accessRequest.accessType || 'SHELL',
+      }
     );
 
     logger.info('accessRequestService.generateSshCredentials: credentials issued', {
@@ -1000,8 +1047,11 @@ export async function generateSshCredentials({
     // accept-new mirrors the web terminal so the first connect isn't blocked by
     // an interactive host-key prompt.
     const connectHost = server.ipAddress || server.hostname;
-    const connectCommand =
-      `ssh -i id_ed25519 -o CertificateFile=id_ed25519-cert.pub -o StrictHostKeyChecking=accept-new ${primaryPrincipal}@${connectHost} -p ${port}`;
+    // Files-only certificates can't open a shell, so the copy-paste command
+    // is the sftp one.
+    const connectCommand = filesOnly
+      ? `sftp -i id_ed25519 -o CertificateFile=id_ed25519-cert.pub -o StrictHostKeyChecking=accept-new -P ${port} ${primaryPrincipal}@${connectHost}`
+      : `ssh -i id_ed25519 -o CertificateFile=id_ed25519-cert.pub -o StrictHostKeyChecking=accept-new ${primaryPrincipal}@${connectHost} -p ${port}`;
 
     const result = {
       privateKey: privateKeyBuf.toString('utf8'),
@@ -1020,6 +1070,8 @@ export async function generateSshCredentials({
       // Null until the server has been pinned.
       hostKeyFingerprint: server.hostKeyFingerprint || null,
       hostKeyAlgorithm: server.hostKeyAlgorithm || null,
+      // 'FILES_ONLY' = the certificate only allows SFTP (2.2.0).
+      accessType: accessRequest.accessType || 'SHELL',
     };
 
     return result;
@@ -1879,7 +1931,7 @@ export async function getAccessIntent({ orgId, userId, permissions, serverId, sc
         expiresAt: { gt: new Date() },
       },
       orderBy: { approvedAt: 'desc' },
-      select: { id: true, requestedPrincipal: true, expiresAt: true, breakGlass: true },
+      select: { id: true, requestedPrincipal: true, expiresAt: true, breakGlass: true, accessType: true },
     }),
     prisma.accessRequest.findFirst({
       where: {
@@ -1932,6 +1984,10 @@ export async function getAccessIntent({ orgId, userId, permissions, serverId, sc
     jitEnabled: !!jitPolicy,
     breakGlass: !!activeAr?.breakGlass,
     fileTransfer: intentFileTransfer(verdicts[serverId]?.fileTransfer, ftSettings),
+    // 2.2.0 files only: the active request's type (null without one), and
+    // whether a new request here would be forced to FILES_ONLY by policy.
+    accessType: activeAr ? activeAr.accessType || 'SHELL' : null,
+    filesOnlyForced: !!verdicts[serverId]?.filesOnly,
   };
 }
 
@@ -1996,6 +2052,8 @@ export async function getAccessIntentsBulk({ orgId, userId, serverIds, scope = U
       isProduction: false,
       reason: null,
       fileTransfer: 'DISABLED',
+      accessType: null,
+      filesOnlyForced: false,
     };
   }
   if (ids.length === 0) return intents;
@@ -2023,7 +2081,7 @@ export async function getAccessIntentsBulk({ orgId, userId, serverIds, scope = U
         expiresAt: { gt: new Date() },
       },
       orderBy: { approvedAt: 'desc' },
-      select: { id: true, serverId: true, expiresAt: true },
+      select: { id: true, serverId: true, expiresAt: true, accessType: true },
     }),
     prisma.accessRequest.findMany({
       where: {
@@ -2047,6 +2105,7 @@ export async function getAccessIntentsBulk({ orgId, userId, serverIds, scope = U
     entry.isProduction = verdict.isProduction;
     entry.reason = verdict.reason;
     entry.fileTransfer = intentFileTransfer(verdict.fileTransfer, ftSettings);
+    entry.filesOnlyForced = !!verdict.filesOnly;
   }
 
   // Most-recent-first ordering above means the first hit per serverId wins,
@@ -2057,6 +2116,7 @@ export async function getAccessIntentsBulk({ orgId, userId, serverIds, scope = U
     entry.hasActiveAccess = true;
     entry.activeRequestId = ar.id;
     entry.expiresAt = ar.expiresAt;
+    entry.accessType = ar.accessType || 'SHELL';
   }
   for (const ar of pendingArs) {
     const entry = intents[ar.serverId];
@@ -2439,6 +2499,7 @@ export async function verifyBreakGlass({ orgId, invokerId, invokerPermissions, c
       // Same rules as any other approval, on the break-glass policy. There is
       // no "I need to upload files" on the break-glass form.
       fileTransferMode: effectiveMode(await policyFileTransfer(orgId, policy), { uploadRequested: false }),
+      accessType: resolveAccessType('SHELL', { policyFilesOnly: !!policy.filesOnly }),
     },
     include: REQUEST_INCLUDE,
   });
@@ -2456,6 +2517,7 @@ export async function verifyBreakGlass({ orgId, invokerId, invokerPermissions, c
     ip,
     userAgent,
     severity: 'HIGH',
+    accessType: ar.accessType,
   });
 
   try {

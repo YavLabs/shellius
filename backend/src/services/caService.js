@@ -170,6 +170,27 @@ const STANDARD_PERMITS = new Set([
 ]);
 
 /**
+ * The only critical options Shellius ever signs, name → the one value it
+ * may have. `force-command=internal-sftp` makes a "files only" certificate
+ * (2.2.0): sshd runs its built-in SFTP server for every session. Anything
+ * else (another command, source-address, verify-required…) is refused, so
+ * a caller can't mint a certificate whose behaviour nobody reviewed.
+ */
+export const ALLOWED_CRITICAL_OPTIONS = Object.freeze({ 'force-command': 'internal-sftp' });
+
+/**
+ * Validate a critical-options object against ALLOWED_CRITICAL_OPTIONS.
+ * @throws {ApiError} 400 UNSUPPORTED_CRITICAL_OPTION
+ */
+export function assertCriticalOptions(criticalOptions) {
+  for (const [name, value] of Object.entries(criticalOptions || {})) {
+    if (!Object.prototype.hasOwnProperty.call(ALLOWED_CRITICAL_OPTIONS, name) || value !== ALLOWED_CRITICAL_OPTIONS[name]) {
+      throw new ApiError(400, `Unsupported certificate critical option: ${name}`, { code: 'UNSUPPORTED_CRITICAL_OPTION' });
+    }
+  }
+}
+
+/**
  * Sign a user or host public key with the org's active CA key.
  *
  * @param {object} params
@@ -180,7 +201,11 @@ const STANDARD_PERMITS = new Set([
  * @param {'USER'|'HOST'} [params.certType='USER']
  * @param {string}   params.keyId            - Free-form identifier embedded in cert
  * @param {object}   [params.extensions={}]  - ssh-keygen extension flags
- * @param {object}   [params.criticalOptions={}] - ssh-keygen critical option flags
+ * @param {object}   [params.criticalOptions={}] - critical options; only
+ *   ALLOWED_CRITICAL_OPTIONS (force-command=internal-sftp). A certificate with
+ *   force-command is always signed with no extensions at all.
+ * @param {boolean}  [params.noExtensions=false] - sign with no extensions
+ *   (`-O clear`): no pty, port/agent/X11 forwarding or user rc
  * @returns {Promise<{ signedCert: string, serial: BigInt, caKeyPairId: string }>}
  */
 export async function signCertificate({
@@ -192,9 +217,15 @@ export async function signCertificate({
   keyId,
   extensions = {},
   criticalOptions = {},
+  noExtensions = false,
 }) {
   if (!orgId) throw new ApiError(400, 'orgId is required');
   if (!publicKey) throw new ApiError(400, 'publicKey is required');
+  assertCriticalOptions(criticalOptions);
+  const forcesCommand = Object.prototype.hasOwnProperty.call(criticalOptions || {}, 'force-command');
+  if ((noExtensions || forcesCommand) && Object.keys(extensions || {}).length > 0) {
+    throw new ApiError(400, 'A files-only certificate cannot carry extensions');
+  }
   if (!Array.isArray(principals) || principals.length === 0) {
     throw new ApiError(400, 'principals must be a non-empty array');
   }
@@ -255,7 +286,7 @@ export async function signCertificate({
     // so an explicit extension list means exactly what it says rather than
     // "the defaults, plus these".
     const standard = Object.keys(extensions).filter((k) => STANDARD_PERMITS.has(k));
-    if (standard.length > 0) args.push('-O', 'clear');
+    if (standard.length > 0 || noExtensions || forcesCommand) args.push('-O', 'clear');
     for (const [extName, extVal] of Object.entries(extensions)) {
       if (STANDARD_PERMITS.has(extName)) {
         args.push('-O', extName);
@@ -266,9 +297,12 @@ export async function signCertificate({
       }
     }
 
-    // Critical option flags (e.g. { 'source-address': '10.0.0.0/8' })
+    // Critical options — only the allow-listed ones reach this point
+    // (assertCriticalOptions above). force-command is an ssh-keygen option
+    // in its own right; `critical:` is for names it does not know.
     for (const [optName, optVal] of Object.entries(criticalOptions)) {
-      args.push('-O', `critical:${optName}=${optVal}`);
+      if (optName === 'force-command') args.push('-O', `force-command=${optVal}`);
+      else args.push('-O', `critical:${optName}=${optVal}`);
     }
 
     args.push(userPubPath);
@@ -480,6 +514,8 @@ export async function getFingerprint(orgId) {
 export default {
   generateCaKeyPair,
   signCertificate,
+  assertCriticalOptions,
+  ALLOWED_CRITICAL_OPTIONS,
   revokeCertificate,
   rotateCaKeyPair,
   getPublicKey,

@@ -100,6 +100,8 @@ function summarize(ar, approver) {
     // The page must offer "Approve with upload" explicitly: a plain approve
     // from this link grants download only.
     fileUploadRequested: !!ar.fileUploadRequested,
+    // "Files only" badge: SFTP, no shell (2.2.0).
+    accessType: ar.accessType || 'SHELL',
     // Lets the confirmation page ask for a sign-in up front rather than
     // offering buttons that are going to be refused.
     requiresSession: needsSession(ar),

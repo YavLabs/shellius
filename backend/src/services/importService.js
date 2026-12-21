@@ -751,6 +751,9 @@ async function commitPolicy(orgId, row, raw, overwrite, cache) {
     priority: int(raw.priority, 100),
     allowKeyDownload: bool(raw.allowKeyDownload),
     fileTransfer: fileTransferOf(raw.fileTransfer),
+    // 2.2.0 "files only" policy. Blank keeps the default (false on create,
+    // unchanged on overwrite).
+    filesOnly: bool(raw.filesOnly, undefined),
     approverGroupId,
     approverRoles: await Promise.all(
       list(raw.approverRoles).map(async (r) => {
