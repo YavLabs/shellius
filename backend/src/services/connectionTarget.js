@@ -175,7 +175,17 @@ async function resolveQuickConnect({ userId, orgId, ticket }) {
   };
 }
 
-async function resolveAccessRequest({ purpose, userId, orgId, role, permissions, scope, requestId, principalOverride }) {
+/**
+ * Every check on an access-request connect that comes before a credential is
+ * used or issued: requester only, SSH, APPROVED, unexpired, files-only
+ * (narrowed by the current policy) refused for terminals, server in the
+ * caller's customer scope. Files sessions also run this alone before handing
+ * back an already-open session for the same request (filesSessionService).
+ *
+ * @returns {Promise<{ accessRequest: object, fullServer: object, accessType: 'SHELL'|'FILES_ONLY' }>}
+ * @throws {ConnectError}
+ */
+export async function checkAccessRequest({ purpose = 'terminal', userId, orgId, permissions, scope, requestId }) {
   let accessRequest;
   try {
     accessRequest = await accessRequestService.getById({ requestId, orgId, callerId: userId, callerPermissions: permissions });
@@ -194,14 +204,27 @@ async function resolveAccessRequest({ purpose, userId, orgId, role, permissions,
   if (accessRequest.status !== 'APPROVED') {
     throw fail(`Access request is not approved (status: ${accessRequest.status})`, 1008, 409, 'ACCESS_REQUEST_NOT_APPROVED');
   }
+  // An RDP approval is not an SSH grant: it was evaluated without the SSH
+  // principal allow-list, so it must never open a shell, a Files session or
+  // mint a certificate (protocol=both servers would otherwise accept it).
+  if ((accessRequest.protocol || 'SSH') !== 'SSH') {
+    throw fail(accessRequestService.WRONG_PROTOCOL_MESSAGE, 1008, 403, 'WRONG_PROTOCOL');
+  }
   if (!accessRequest.expiresAt || accessRequest.expiresAt <= new Date()) {
     throw fail('Access request has expired', 1008, 410, 'ACCESS_REQUEST_EXPIRED');
   }
   // Files only (2.2.0): never a shell. Checked before any credential is
   // issued. For Keystore servers this is the whole enforcement (their stored
   // identity can't be restricted server-side); certificate-mode targets also
-  // enforce it themselves through force-command=internal-sftp.
-  const accessType = accessRequest.accessType === 'FILES_ONLY' ? 'FILES_ONLY' : 'SHELL';
+  // enforce it themselves through force-command=internal-sftp. A policy made
+  // files-only after approval narrows the request here too (one policy read).
+  let accessType;
+  try {
+    accessType = await accessRequestService.effectiveAccessType(accessRequest);
+  } catch (err) {
+    logger.error('connectionTarget: access type check failed', { requestId, error: err.message });
+    throw fail('Could not check the access policy', 1011, 503, 'POLICY_CHECK_FAILED');
+  }
   if (purpose === 'terminal' && accessType === 'FILES_ONLY') {
     throw fail(FILES_ONLY_MESSAGE, 4403, 403, 'FILES_ONLY_ACCESS');
   }
@@ -216,6 +239,11 @@ async function resolveAccessRequest({ purpose, userId, orgId, role, permissions,
   if (!fullServer || !inScopeServer(scope, fullServer)) {
     throw fail('Server not found', 1008, 404, 'SERVER_NOT_FOUND');
   }
+  return { accessRequest, fullServer, accessType };
+}
+
+async function resolveAccessRequest({ purpose, userId, orgId, role, permissions, scope, requestId, principalOverride }) {
+  const { accessRequest, fullServer, accessType } = await checkAccessRequest({ purpose, userId, orgId, permissions, scope, requestId });
 
   const common = {
     orgId,
@@ -258,6 +286,7 @@ async function resolveAccessRequest({ purpose, userId, orgId, role, permissions,
       callerRole: role,
       callerPermissions: permissions,
       principalOverride,
+      accessTypeChecked: true,
     });
   } catch (err) {
     logger.error('connectionTarget: credential generation failed', { requestId, userId, error: err.message });
@@ -434,6 +463,7 @@ export default {
   ConnectError,
   inScopeServer,
   loadLiveCaller,
+  checkAccessRequest,
   resolveTarget,
   verifyHostKey,
   humanizeConnectError,

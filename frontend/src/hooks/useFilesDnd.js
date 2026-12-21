@@ -6,21 +6,20 @@ import {
   dragLabel,
   dragPayload,
   dragSource,
-  downloadUrlValue,
   moveTargetState,
   nextDragDepth,
-  parseDragPayload,
   springStep,
-  supportsDownloadUrl,
 } from '@/lib/files/dnd';
 import { dropState } from '@/lib/files/actions';
 import { baseName } from '@/lib/fileTransfer';
 
 /**
- * The internal drag in progress, if any. Module-level on purpose: during
- * dragover the browser hides dataTransfer data (only `types` is readable),
- * so drop targets look the payload up here. A drag that comes from another
- * window has the MIME type but no local payload and is refused.
+ * The internal drag in progress, if any — the ONLY source of what is being
+ * moved. Module-level on purpose: during dragover the browser hides
+ * dataTransfer data (only `types` is readable), so drop targets look the
+ * payload up here. The dataTransfer itself carries no paths at all (they
+ * would reach whatever page or app the drag is dropped on), so a drag from
+ * another window has the MIME type but no local payload and is refused.
  */
 let activeDrag = null;
 export const getActiveDrag = () => activeDrag;
@@ -56,7 +55,11 @@ function makeDragImage(text, count) {
  *   internal move    drag the selection onto a folder / breadcrumb / up-row
  *   spring-loading   hover a folder ~800 ms while dragging → it opens
  *   auto-scroll      near the scroller's top/bottom edge
- *   drag out         Chromium: one file → DownloadURL (if a ticket is cached)
+ *
+ * No drag out to the desktop: a DownloadURL must be set synchronously at
+ * dragstart, which would mean minting download links before anyone asked
+ * for one, on internal moves too (security review #2). Downloads go through
+ * the Download action.
  *
  * Drop targets are any element inside the root with `data-drop-dir="<path>"`
  * (and `data-drop-kind="folder"` for spring-loading). The highlight is
@@ -75,7 +78,6 @@ export default function useFilesDnd({
   onMoveDrop,
   onSpringOpen,
   onAnnounce,
-  getDownloadUrl,
   onDragFinished,
   disabled = false,
 }) {
@@ -103,7 +105,7 @@ export default function useFilesDnd({
   const scrollDelta = useRef(0);
   const raf = useRef(0);
   const cb = useRef({});
-  cb.current = { onUploadDrop, onMoveDrop, onSpringOpen, onAnnounce, getDownloadUrl, onDragFinished };
+  cb.current = { onUploadDrop, onMoveDrop, onSpringOpen, onAnnounce, onDragFinished };
 
   const stopScroll = () => {
     scrollDelta.current = 0;
@@ -214,9 +216,10 @@ export default function useFilesDnd({
     }
     if (v.source === 'external') {
       cb.current.onUploadDrop?.(v.dir, e.dataTransfer);
-    } else {
-      const payload = drag || parseDragPayload(e.dataTransfer.getData(INTERNAL_MIME));
-      if (payload) cb.current.onMoveDrop?.(payload.paths, v.dir);
+    } else if (drag && drag.sessionId === sessionId) {
+      // In-memory drag of this page and this server only (evaluate() already
+      // refused anything else; checked again here, at the point of use).
+      cb.current.onMoveDrop?.(drag.paths, v.dir, drag.sessionId);
     }
   };
 
@@ -233,20 +236,10 @@ export default function useFilesDnd({
       const paths = entries.map((x) => x.path);
       activeDrag = dragPayload({ sessionId, paths, sourceDir: currentDir });
       const dt = e.dataTransfer;
-      dt.effectAllowed = 'copyMove';
-      dt.setData(INTERNAL_MIME, JSON.stringify(activeDrag));
-      dt.setData('text/plain', paths.join('\n'));
-      // Drag a single file out to the desktop (Chromium only, best effort).
-      if (entries.length === 1 && entries[0].type === 'file' && supportsDownloadUrl()) {
-        const url = cb.current.getDownloadUrl?.(entries[0].path);
-        if (url) {
-          try {
-            dt.setData('DownloadURL', downloadUrlValue(entries[0].name, url));
-          } catch {
-            /* not supported: the internal move still works */
-          }
-        }
-      }
+      dt.effectAllowed = 'move';
+      // Only the type marks it as ours; the value is opaque. Remote paths
+      // never go into the dataTransfer (no text/plain, no DownloadURL).
+      dt.setData(INTERNAL_MIME, '1');
       const label = dragLabel(entries.map((x) => x.name || baseName(x.path)));
       const img = makeDragImage(entries.length === 1 ? label : `Moving ${label}`, entries.length);
       if (img && dt.setDragImage) {

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { loadViewMode, saveViewMode, loadRecent, saveRecent, pushRecent, RECENT_MAX } from './prefs';
+import { loadViewMode, saveViewMode, loadRecent, saveRecent, pushRecent, clearFilesData, RECENT_MAX } from './prefs';
 
 describe('files prefs', () => {
   beforeEach(() => localStorage.clear());
@@ -26,5 +26,17 @@ describe('files prefs', () => {
   it('tolerates garbage in storage', () => {
     localStorage.setItem('shellius.files.recent:u1', '{bad');
     expect(loadRecent('u1')).toEqual([]);
+  });
+  it('sign-out clears every recent list (servers + paths), keeps the view choice', () => {
+    saveRecent('u1', [{ serverId: 's1', path: '/etc' }]);
+    saveRecent('u2', [{ host: 'h', path: '/root' }]);
+    saveViewMode('u1', 'grid');
+    localStorage.setItem('unrelated', 'x');
+    clearFilesData();
+    expect(loadRecent('u1')).toEqual([]);
+    expect(loadRecent('u2')).toEqual([]);
+    expect(Object.keys(localStorage).filter((k) => k.startsWith('shellius.files.recent:'))).toEqual([]);
+    expect(loadViewMode('u1')).toBe('grid');
+    expect(localStorage.getItem('unrelated')).toBe('x');
   });
 });

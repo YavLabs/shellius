@@ -790,7 +790,7 @@ func webTerminalFallback(client *api.Client, requestID string, cause error) tea.
 
 // filesOnlyError is the refusal for a shell on files-only access.
 func filesOnlyError() error {
-	return errors.New(api.FilesOnlyMessage + ".\nUse `shellius sftp <host>` / `shellius scp`, or the Files page in the Shellius web app.")
+	return errors.New(api.FilesOnlyMessage + ".\nUse the Files page in the Shellius web app (or `shellius sftp <host>` / `shellius scp`\nwhen the access allows uploads; download-only files access stays on the Files page).")
 }
 
 // sshConnectMsg carries credentials and the target host for the SSH connection.

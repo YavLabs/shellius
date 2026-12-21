@@ -262,6 +262,12 @@ async function applyGroupMembership(orgId, userId, groupIds, actor, meta = {}) {
       : []),
   ]);
 
+  // Leaving a group can narrow a scoped user's customer scope.
+  if (removed.length > 0) {
+    const u = await prisma.user.findFirst({ where: { id: userId, orgId }, select: { accessScope: true } });
+    if (u?.accessScope === 'CUSTOMERS') await terminalService.endSessionsForScopeChange(orgId, [userId]);
+  }
+
   if (actor && (added.length > 0 || removed.length > 0)) {
     await auditLog({
       orgId,
@@ -425,6 +431,13 @@ export async function assignUserScope(orgId, userId, data, actor, callerScope = 
       ? [prisma.userCustomerScope.createMany({ data: customerIds.map((customerId) => ({ userId, customerId })) })]
       : []),
   ]);
+
+  // Narrowed (or changed at all): sessions opened under the old scope end,
+  // like on a role change — they were only scope-checked when opened.
+  const beforeIds = new Set(before.map((b) => b.customerId));
+  const scopeChanged =
+    target.accessScope !== accessScope || beforeIds.size !== customerIds.length || customerIds.some((id) => !beforeIds.has(id));
+  if (scopeChanged) await terminalService.endSessionsForScopeChange(orgId, [userId]);
 
   if (actor) {
     await auditLog({

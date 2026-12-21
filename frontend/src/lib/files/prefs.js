@@ -56,3 +56,23 @@ export function saveRecent(userId, list) {
     /* ignore */
   }
 }
+
+/**
+ * Sign-out: forget every Files entry that names a server or a path (recent
+ * locations, for any user who signed in on this browser). The list/grid
+ * choice holds neither and stays.
+ */
+export function clearFilesData() {
+  const st = storage();
+  if (!st) return;
+  try {
+    const doomed = [];
+    for (let i = 0; i < st.length; i += 1) {
+      const k = st.key(i);
+      if (k && k.startsWith('shellius.files.recent:')) doomed.push(k);
+    }
+    for (const k of doomed) st.removeItem(k);
+  } catch {
+    /* ignore */
+  }
+}

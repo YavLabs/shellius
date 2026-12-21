@@ -742,6 +742,19 @@ export function list(userId, orgId, { kind = 'terminal' } = {}) {
   return out;
 }
 
+/**
+ * The caller's live hub records of one kind — internal (services only, never
+ * serialized): Files session caps and reuse (filesSessionService).
+ */
+export function liveRecords(userId, orgId, { kind = 'terminal' } = {}) {
+  const out = [];
+  for (const rec of sessions.values()) {
+    if (rec.ended || rec.userId !== userId || rec.orgId !== orgId || rec.kind !== kind) continue;
+    out.push(rec);
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // Access-request expiry watcher — ends sessions whose backing access request
 // has expired or been revoked, even while nobody is attached.
@@ -884,6 +897,7 @@ export default {
   getConnectSpec,
   list,
   endAllForUser,
+  liveRecords,
   startExpiryWatcher,
   stopExpiryWatcher,
   endAll,

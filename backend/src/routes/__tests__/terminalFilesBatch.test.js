@@ -296,8 +296,10 @@ describe('delete: batch and recursive', () => {
     await updateFileTransferSettings(org.id, { zipMaxFiles: 3 });
     try {
       const res = await auth(request(app).delete(`${api(s)}/files`)).send({ paths: ['big'], recursive: true });
-      expect(res.status).toBe(200);
-      expect(res.body.data.failed).toEqual([expect.objectContaining({ path: `${HOME}/big`, code: 'DELETE_LIMIT_EXCEEDED' })]);
+      // One budget for the whole batch (security review #2): over it, the
+      // request is refused as a whole before anything is deleted.
+      expect(res.status).toBe(413);
+      expect(res.body.error).toMatchObject({ code: 'DELETE_LIMIT_EXCEEDED', details: { batch: true } });
       expect(fs.readdirSync(h('big'))).toHaveLength(5);
       const single = await auth(request(app).delete(`${api(s)}/files`)).query({ path: 'big', recursive: true });
       expect(single.status).toBe(413);

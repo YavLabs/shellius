@@ -9,6 +9,10 @@
  * the same way ssh2 reports them.
  *
  * Fault injection: `sftp.failWrites = n` fails the next n write() calls.
+ * `sftp.hooks[opName] = async (path) => {}` runs before that operation
+ * (realpath, lstat, unlink, rmdir) — e.g. to swap a folder for a link mid-
+ * walk; `sftp.afterHooks[opName]` right after it succeeded. `sftp.attrsFor = (path, attrs) => attrs` rewrites what lstat / stat /
+ * readdir report (another owner, other mode bits).
  */
 
 import { EventEmitter } from 'events';
@@ -54,6 +58,9 @@ export class FakeSftp extends EventEmitter {
     this.handles = new Map();
     this.nextHandle = 1;
     this.failWrites = 0;
+    this.hooks = {};
+    this.afterHooks = {};
+    this.attrsFor = null;
     this.ended = false;
     this.calls = [];
   }
@@ -62,13 +69,24 @@ export class FakeSftp extends EventEmitter {
     return path.join(this.root, p);
   }
 
-  _do(name, cb, fn) {
+  _do(name, cb, fn, p) {
     this.calls.push(name);
     if (this.ended) {
       process.nextTick(cb, Object.assign(new Error('No SFTP channel'), { code: 4 }));
       return;
     }
-    fn().then(
+    const pre = this.hooks[name];
+    const post = this.afterHooks[name];
+    let run = pre ? () => Promise.resolve(pre(p)).then(fn) : fn;
+    if (post) {
+      const inner = run;
+      run = async () => {
+        const v = await inner();
+        await post(p);
+        return v;
+      };
+    }
+    run().then(
       (v) => cb(undefined, ...(v instanceof Multi ? v.args : [v])),
       (err) => cb(err.code && typeof err.code === 'number' ? err : sftpErr(err))
     );
@@ -82,15 +100,20 @@ export class FakeSftp extends EventEmitter {
       const root = await fsp.realpath(this.root);
       if (real && (real === root || real.startsWith(`${root}/`))) return real.slice(root.length) || '/';
       return path.posix.normalize(p);
-    });
+    }, p);
+  }
+
+  _attrs(p, st) {
+    const a = toAttrs(st);
+    return this.attrsFor ? this.attrsFor(path.posix.normalize(p), a) : a;
   }
 
   lstat(p, cb) {
-    this._do('lstat', cb, async () => toAttrs(await fsp.lstat(this.local(p))));
+    this._do('lstat', cb, async () => this._attrs(p, await fsp.lstat(this.local(p))), p);
   }
 
   stat(p, cb) {
-    this._do('stat', cb, async () => toAttrs(await fsp.stat(this.local(p))));
+    this._do('stat', cb, async () => this._attrs(p, await fsp.stat(this.local(p))), p);
   }
 
   readlink(p, cb) {
@@ -103,7 +126,7 @@ export class FakeSftp extends EventEmitter {
       const out = [];
       for (const filename of names) {
         const st = await fsp.lstat(path.join(this.local(p), filename));
-        out.push({ filename, longname: filename, attrs: toAttrs(st) });
+        out.push({ filename, longname: filename, attrs: this._attrs(path.posix.join(p, filename), st) });
       }
       return out;
     });
@@ -159,7 +182,7 @@ export class FakeSftp extends EventEmitter {
   }
 
   unlink(p, cb) {
-    this._do('unlink', cb, async () => fsp.unlink(this.local(p)));
+    this._do('unlink', cb, async () => fsp.unlink(this.local(p)), p);
   }
 
   rmdir(p, cb) {
@@ -170,7 +193,7 @@ export class FakeSftp extends EventEmitter {
         if (err.code === 'ENOTEMPTY') throw Object.assign(new Error('not empty'), { code: 4 });
         throw err;
       }
-    });
+    }, p);
   }
 
   mkdir(p, cb) {

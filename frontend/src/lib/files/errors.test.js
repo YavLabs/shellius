@@ -13,6 +13,15 @@ describe('filesErrorMessage', () => {
     expect(filesErrorMessage(err('FILES_ONLY_POLICY'))).toMatch(/RDP is not available/);
     expect(filesErrorMessage({ code: 'INVALID_MOVE' })).toMatch(/not possible/);
   });
+  it('maps the security review #2 codes', () => {
+    expect(filesErrorMessage(err('TOO_MANY_SESSIONS'))).toMatch(/Close one/);
+    expect(filesErrorMessage(err('WRONG_PROTOCOL'))).toMatch(/for RDP/);
+    expect(filesErrorMessage(err('FILES_ONLY_READ_ONLY'))).toMatch(/download-only/);
+    expect(filesErrorMessage(err('TREE_CHANGED'))).toMatch(/stopped/);
+    expect(filesErrorMessage(err('UNSAFE_TREE'))).toMatch(/other users/);
+    expect(filesErrorMessage(err('DELETE_LIMIT_EXCEEDED'))).toMatch(/Nothing was deleted/);
+    expect(filesErrorMessage(err('TOO_MANY_TRANSFERS'))).toMatch(/6 across your sessions/);
+  });
   it('falls back to the existing messages', () => {
     expect(filesErrorMessage(err('PATH_NOT_FOUND'))).toMatch(/no longer exists/);
     expect(filesErrorMessage(null, 'x')).toBe('x');

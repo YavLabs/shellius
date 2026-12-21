@@ -656,7 +656,7 @@ function Step4({ form, onChange, errors }) {
 
         <SwitchField
           label="Allow SSH key download"
-          description="Risky. Users can download a short-lived key pair and connect from outside the web terminal. Logged as a distinct audit event."
+          description="Risky. Users can download a short-lived key pair and connect from outside the web terminal. Logged as a distinct audit event. A key can do everything SFTP allows, so files-only access gets one only when it allows upload (Full); download-only files access stays on the Files page."
           checked={!!form.allowKeyDownload}
           onCheckedChange={(v) => onChange('allowKeyDownload', v)}
         />

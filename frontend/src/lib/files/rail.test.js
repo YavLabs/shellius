@@ -62,6 +62,8 @@ describe('rail helpers', () => {
   it('end reasons', () => {
     expect(endReasonCopy('idle').title).toMatch(/inactivity/);
     expect(endReasonCopy('weird').title).toBe('Session ended');
+    expect(endReasonCopy('scope_changed').title).toBe('Access changed');
+    expect(canReconnectAfter('scope_changed')).toBe(true);
     expect(canReconnectAfter('idle')).toBe(true);
     expect(canReconnectAfter('expired')).toBe(false);
     expect(canReconnectAfter('revoked')).toBe(false);

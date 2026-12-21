@@ -5,6 +5,9 @@
  * additions › Files sessions"):
  *
  *   POST   /api/files/sessions                 { requestId, principal? } | { ticket } → 201 { session }
+ *                                              (200 { session, reused: true } when the caller already has
+ *                                              one open for the same request + principal; 429
+ *                                              TOO_MANY_SESSIONS past 10 per user / 2 per request)
  *   GET    /api/files/sessions                 → { sessions }   (caller's, kind files)
  *   POST   /api/files/sessions/:id/keepalive   → { endsAt, idleEndsAt }
  *   DELETE /api/files/sessions/:id             → { session }
@@ -45,7 +48,11 @@ const closeLimiter = userRateLimiter({ keyPrefix: 'rl:files-close', windowSecond
 // Exactly one of requestId (optionally with principal) or ticket.
 const openSchema = Joi.object({
   requestId: Joi.string().max(128),
-  principal: Joi.string().max(64).allow('', null),
+  // Same login-name rule generateSshCredentials applies, checked up front.
+  principal: Joi.string()
+    .pattern(/^[a-z_][a-z0-9_-]{0,31}$/)
+    .allow('', null)
+    .messages({ 'string.pattern.base': 'principal must be a valid login name (lowercase letters, digits, _ and -)' }),
   ticket: Joi.string().max(512),
 })
   .xor('requestId', 'ticket')
@@ -72,7 +79,9 @@ router.post(
       ip: req.ip || null,
       userAgent: req.headers['user-agent'] || null,
     });
-    res.status(201).json({ success: true, data: { session } });
+    // 200 + reused:true when the caller's open session for the same request
+    // and principal was handed back instead of opening a new one.
+    res.status(session.reused ? 200 : 201).json({ success: true, data: { session, reused: !!session.reused } });
   })
 );
 

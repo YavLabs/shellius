@@ -57,6 +57,17 @@ could follow. See `docs/file-transfer.md`.
 - Downloads use short-lived tickets (10 minutes, bound to user, session and
   path, void once the session ends) so the browser can download natively
   without a token in the URL.
+- An RDP approval can no longer be used for SSH (terminal, Files, key
+  download): `WRONG_PROTOCOL`. A policy made files-only narrows already
+  approved shell requests the next time they are used. Files-only access
+  that is download-only never gets a downloadable key (`FILES_ONLY_READ_ONLY`).
+- Files page: the same request reuses its open session; at most 10 open
+  servers per user and 2 per request (`TOO_MANY_SESSIONS`); 6 transfers per
+  user across sessions; stalled downloads are closed after 5 minutes.
+- Recursive delete stops if the tree changes under it (`TREE_CHANGED`) and
+  refuses trees other users can write to (`UNSAFE_TREE`); a batch shares one
+  file budget. No drag-out to the desktop and no remote paths in drag data. A
+  customer scope change ends open sessions; sign-out clears Files recents.
 
 ### Migration notes
 

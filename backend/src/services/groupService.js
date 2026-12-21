@@ -5,6 +5,21 @@ import { customerScopeWhere } from '../lib/scope.js';
 import { log as auditLog } from './auditService.js';
 import { hasPermission } from './roleService.js';
 
+/**
+ * End the live sessions of users whose customer scope may have narrowed
+ * (terminalService.endSessionsForScopeChange). Imported lazily: the terminal
+ * stack pulls in most of the services layer.
+ */
+async function endScopedSessions(orgId, userIds) {
+  if (!userIds.length) return;
+  try {
+    const terminalService = await import('./terminalService.js');
+    await terminalService.endSessionsForScopeChange(orgId, userIds);
+  } catch {
+    /* best effort, like every other session kill */
+  }
+}
+
 // Lean user DTO used everywhere a user relation is embedded in a response —
 // see docs/auth-hardening.md Revision 2 "Avatars".
 const USER_DTO_SELECT = { id: true, name: true, email: true, avatarUrl: true };
@@ -139,6 +154,9 @@ export async function removeMember(orgId, groupId, userId) {
   });
   if (!membership) throw new ApiError(404, 'Membership not found');
   await prisma.groupMembership.delete({ where: { id: membership.id } });
+  // Leaving a group can narrow a scoped user's customer scope.
+  const user = await prisma.user.findFirst({ where: { id: userId, orgId }, select: { accessScope: true } });
+  if (user?.accessScope === 'CUSTOMERS') await endScopedSessions(orgId, [userId]);
   return { success: true };
 }
 
@@ -207,6 +225,17 @@ export async function assignGroupScope(orgId, groupId, data, actor, callerScope 
     prisma.groupCustomerScope.deleteMany({ where: { groupId } }),
     ...(ids.length ? [prisma.groupCustomerScope.createMany({ data: ids.map((customerId) => ({ groupId, customerId })) })] : []),
   ]);
+
+  // Every CUSTOMERS-scoped member's effective scope may have changed.
+  const beforeIds = new Set(before.map((b) => b.customerId));
+  const changed = group.accessScope !== accessScope || beforeIds.size !== ids.length || ids.some((id) => !beforeIds.has(id));
+  if (changed) {
+    const members = await prisma.groupMembership.findMany({
+      where: { groupId, user: { orgId, accessScope: 'CUSTOMERS' } },
+      select: { userId: true },
+    });
+    await endScopedSessions(orgId, members.map((m) => m.userId));
+  }
 
   if (actor) {
     await auditLog({

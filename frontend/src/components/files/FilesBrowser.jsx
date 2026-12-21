@@ -51,10 +51,9 @@ import {
 } from '@/lib/files/selection';
 import { captureDrop, treeFromCapturedDrop, treeFromFileList } from '@/lib/files/folderTree';
 import { prepareUpload } from '@/lib/files/uploadFlow';
-import { supportsDownloadUrl, isTouchOnly } from '@/lib/files/dnd';
+import { isTouchOnly } from '@/lib/files/dnd';
 import { nextGroupId } from '@/hooks/useFileUploads';
 
-const TICKET_TTL_MS = 9 * 60 * 1000;
 
 const isTyping = (el) =>
   !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
@@ -116,7 +115,6 @@ function FilesBrowser({
   const fileInputRef = useRef(null);
   const folderInputRef = useRef(null);
   const itemRefs = useRef(new Map());
-  const ticketCache = useRef(new Map());
   const focusByKeyboard = useRef(false);
   const checkboxShift = useRef(false);
 
@@ -193,25 +191,6 @@ function FilesBrowser({
     } catch (err) {
       handleError(err, 'Download failed.');
     }
-  };
-
-  /** Chromium drag-out: needs a ticket synchronously at dragstart, so prefetch on press. */
-  const prefetchTicket = (entry) => {
-    if (entry.type !== 'file' || !supportsDownloadUrl() || !actionState('download', { mode, entries: [entry] }).enabled) return;
-    const hit = ticketCache.current.get(entry.path);
-    if (hit && hit.exp > Date.now()) return;
-    ticketCache.current.set(entry.path, { url: null, exp: Date.now() + TICKET_TTL_MS });
-    createDownloadTicket(sessionId, { path: entry.path, kind: 'file' })
-      .then((t) => {
-        const rel = resolveDownloadUrl(t.url);
-        const url = /^https?:/i.test(rel) ? rel : new URL(rel, window.location.origin).href;
-        ticketCache.current.set(entry.path, { url, exp: Date.now() + TICKET_TTL_MS });
-      })
-      .catch(() => ticketCache.current.delete(entry.path));
-  };
-  const getDownloadUrl = (p) => {
-    const hit = ticketCache.current.get(p);
-    return hit && hit.url && hit.exp > Date.now() ? hit.url : null;
   };
 
   // ── Uploads ──────────────────────────────────────────────────────────────
@@ -372,10 +351,13 @@ function FilesBrowser({
     scrollRef,
     disabled: !listing,
     onUploadDrop: uploadDropped,
-    onMoveDrop: (paths, dir) => doMove(paths, dir),
+    // Only a drag that started on this server's listing moves anything.
+    onMoveDrop: (paths, dir, fromSessionId) => {
+      if (fromSessionId !== sessionId) return;
+      doMove(paths, dir);
+    },
     onSpringOpen: (dir) => load(dir),
     onAnnounce,
-    getDownloadUrl,
     onDragFinished: () => setDraggingPaths(null),
   });
   const dropStateFor = (dir) => (dnd.state.active && dnd.state.dir === dir ? (dnd.state.enabled ? 'ok' : 'no') : null);
@@ -517,7 +499,6 @@ function FilesBrowser({
           'data-entry-type': entry.type,
           ...(isDir ? { 'data-drop-dir': entry.path, 'data-drop-kind': 'folder' } : {}),
           draggable: !touch,
-          onPointerDown: () => prefetchTicket(entry),
           onClick: (e) => {
             if (e.detail > 1) return;
             select((s) => clickSelect(s, entry.path, { order, toggle: e.metaKey || e.ctrlKey, range: e.shiftKey }));

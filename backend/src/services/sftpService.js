@@ -49,6 +49,15 @@ import { log as auditLog } from './auditService.js';
 const finishedAsync = promisify(finished);
 
 export const MAX_CONCURRENT_TRANSFERS = 3;
+// Transfer slots one user may hold across all of their sessions (each Files
+// or terminal session has its own 3, so without this the session count
+// multiplies them).
+export const MAX_CONCURRENT_TRANSFERS_PER_USER = 6;
+// A download or zip whose client has read nothing for this long is cut off,
+// so a stalled transfer can't hold a slot and keep its session "busy" (no
+// idle timeout) forever.
+export const TRANSFER_STALL_MS = 5 * 60 * 1000;
+let transferStallMs = TRANSFER_STALL_MS;
 // Chunk PUTs that may be receiving a body at once: per upload (the browser
 // sends three), and per user across all of their sessions. Refused with 429
 // before a single body byte is read, so parallel PUTs can't pile up memory.
@@ -65,6 +74,10 @@ const ZIP_EXTRA_ENTRIES = 10000;
 const ZIP_WALK_CACHE_PER_SESSION = 4;
 export const UPLOAD_TTL_SECONDS = 24 * 60 * 60;
 export const TICKET_TTL_SECONDS = 10 * 60;
+// purpose "drag" (security review #2, finding 4): a link that may end up in
+// another page or app when a drag is dropped there, so it is short-lived
+// and redeemable once.
+export const DRAG_TICKET_TTL_SECONDS = 60;
 const FILE_TRANSFERS_CAP = 500; // Session.metadata.fileTransfers
 const MAX_PATH_LENGTH = 4096;
 const SYMLINK_LOOKUPS_MAX = 500; // readlink calls per listing
@@ -113,6 +126,9 @@ const states = new Map();
 /** userId -> chunk PUTs currently receiving a body (all sessions). */
 const userChunksInFlight = new Map();
 
+/** userId -> transfer slots held across all of the user's sessions. */
+const userSlots = new Map();
+
 function stateFor(sessionId) {
   let st = states.get(sessionId);
   if (!st) {
@@ -160,13 +176,23 @@ function assertLive(rec) {
  * `key` is shared by all chunks of an upload and refcounted.
  * @returns {() => void} release (idempotent)
  */
-function acquireSlot(sessionId, key) {
-  const st = stateFor(sessionId);
+function acquireSlot(rec, key) {
+  const st = stateFor(rec.id);
   const held = st.active.get(key) || 0;
-  if (held === 0 && st.active.size >= MAX_CONCURRENT_TRANSFERS) {
-    throw new ApiError(429, `At most ${MAX_CONCURRENT_TRANSFERS} transfers can run at once on one session`, {
-      code: 'TOO_MANY_TRANSFERS',
-    });
+  const userId = rec.userId;
+  if (held === 0) {
+    if (st.active.size >= MAX_CONCURRENT_TRANSFERS) {
+      throw new ApiError(429, `At most ${MAX_CONCURRENT_TRANSFERS} transfers can run at once on one session`, {
+        code: 'TOO_MANY_TRANSFERS',
+      });
+    }
+    if ((userSlots.get(userId) || 0) >= MAX_CONCURRENT_TRANSFERS_PER_USER) {
+      throw new ApiError(429, `At most ${MAX_CONCURRENT_TRANSFERS_PER_USER} transfers can run at once across all of your sessions`, {
+        code: 'TOO_MANY_TRANSFERS',
+        details: { max: MAX_CONCURRENT_TRANSFERS_PER_USER, scope: 'user' },
+      });
+    }
+    userSlots.set(userId, (userSlots.get(userId) || 0) + 1);
   }
   st.active.set(key, held + 1);
   let released = false;
@@ -174,8 +200,34 @@ function acquireSlot(sessionId, key) {
     if (released) return;
     released = true;
     const n = (st.active.get(key) || 1) - 1;
-    if (n <= 0) st.active.delete(key);
-    else st.active.set(key, n);
+    if (n <= 0) {
+      st.active.delete(key);
+      const u = (userSlots.get(userId) || 1) - 1;
+      if (u <= 0) userSlots.delete(userId);
+      else userSlots.set(userId, u);
+    } else st.active.set(key, n);
+  };
+}
+
+/**
+ * Cut a download/zip off when its client has taken no bytes for
+ * `transferStallMs`. `bump()` on every chunk sent; `stop()` when done.
+ */
+function stallWatchdog(onStall) {
+  let last = Date.now();
+  const every = Math.max(10, Math.min(30_000, Math.floor(transferStallMs / 4)));
+  const timer = setInterval(() => {
+    if (Date.now() - last >= transferStallMs) {
+      clearInterval(timer);
+      onStall();
+    }
+  }, every);
+  timer.unref?.();
+  return {
+    bump: () => {
+      last = Date.now();
+    },
+    stop: () => clearInterval(timer),
   };
 }
 
@@ -547,7 +599,15 @@ function audit(rec, owner, action, metadata = {}) {
  * already taken, a folder that isn't empty, a type clash) rather than from
  * Shellius's own mode checks — audited as `<action>.denied` just the same.
  */
-const TARGET_DENIAL_CODES = new Set(['SFTP_PERMISSION_DENIED', 'ALREADY_EXISTS', 'NOT_EMPTY', 'IS_A_DIRECTORY', 'NOT_A_DIRECTORY']);
+const TARGET_DENIAL_CODES = new Set([
+  'SFTP_PERMISSION_DENIED',
+  'ALREADY_EXISTS',
+  'NOT_EMPTY',
+  'IS_A_DIRECTORY',
+  'NOT_A_DIRECTORY',
+  'UNSAFE_TREE',
+  'TREE_CHANGED',
+]);
 
 async function withDenialAudit(rec, owner, action, meta, fn) {
   try {
@@ -1002,32 +1062,123 @@ function deleteLimit(maxFiles, extra = {}) {
   });
 }
 
+function treeChanged(abs) {
+  return new ApiError(409, `Folder changed while it was being deleted: ${abs} no longer leads where it did. Stopped; nothing outside the folder was touched.`, {
+    code: 'TREE_CHANGED',
+  });
+}
+
 /**
- * Remove a folder and everything in it. The whole tree is walked first with
- * the zip walk's bounds (zipMaxFiles files, +10,000 other entries, 64
- * levels) so nothing is deleted when it is too big; links are removed, never
- * followed (each folder is lstat-ed before it is read, and again before its
- * contents are removed). Holds a transfer slot while it runs.
- * @returns {Promise<{ fileCount: number, dirCount: number }>} what was removed
+ * uid of the login user, as far as SFTP can tell: the owner of its home
+ * folder. Null when unknown (then any folder others can write to is unsafe).
  */
-async function removeTree(rec, sftp, root, settings, counts) {
-  const release = acquireSlot(rec.id, Symbol('delete-walk'));
+async function loginUidOf(rec, sftp) {
+  const st = stateFor(rec.id);
+  if (st.loginUid === undefined) {
+    const home = await homeOf(rec, sftp);
+    const attrs = home && home !== '/' ? await lstatOrNull(sftp, home).catch(() => null) : null;
+    st.loginUid = attrs && Number.isInteger(attrs.uid) ? attrs.uid : null;
+  }
+  return st.loginUid;
+}
+
+/**
+ * Refuse a recursive delete of a tree that holds a folder other users can
+ * write to (group/other-writable) and that the login user doesn't own:
+ * whoever can write there can swap a folder for a link while the delete
+ * runs (UNSAFE_TREE).
+ */
+function assertSafeTree(root, rootAttrs, walk, loginUid) {
+  const absOf = (rel) => (rel ? `${root === '/' ? '' : root}/${rel}` : root);
+  const check = (rel, attrs) => {
+    if (!attrs || typeof attrs.mode !== 'number') return;
+    if ((attrs.mode & 0o022) === 0) return;
+    if (loginUid !== null && attrs.uid === loginUid) return;
+    throw new ApiError(
+      409,
+      `Not deleting ${root} with everything in it: ${absOf(rel)} can be changed by other users (it is group- or world-writable and owned by someone else), so its contents could be swapped while the delete runs. Delete what is inside it yourself, or fix its permissions first.`,
+      { code: 'UNSAFE_TREE', details: { path: absOf(rel) } }
+    );
+  };
+  check('', rootAttrs);
+  for (const [rel, attrs] of walk.dirAttrs || []) check(rel, attrs);
+}
+
+/**
+ * Walk a folder for a recursive delete, with the zip walk's bounds
+ * (zipMaxFiles files, +10,000 other entries, 64 levels), so nothing is
+ * deleted when it is too big. `budget` ({ files, entries }) is shared by the
+ * items of one batch and decremented. Holds a transfer slot while it walks.
+ */
+async function walkForDelete(rec, sftp, root, settings, budget = null) {
+  const release = acquireSlot(rec, Symbol('delete-walk'));
   try {
+    const maxFiles = budget ? Math.max(0, budget.files) : settings.zipMaxFiles;
+    const maxEntries = budget ? Math.max(0, budget.entries) : settings.zipMaxFiles + ZIP_EXTRA_ENTRIES;
     let walk;
     try {
       walk = await walkFrom(sftp, root, [{ rel: '', depth: 0 }], {
-        maxFiles: settings.zipMaxFiles,
+        maxFiles,
         maxBytes: Number.MAX_SAFE_INTEGER,
+        maxEntries,
         keepAll: true,
       });
     } catch (err) {
-      if (err?.code === 'ZIP_LIMIT_EXCEEDED') throw deleteLimit(settings.zipMaxFiles, err.details);
+      if (err?.code === 'ZIP_LIMIT_EXCEEDED') throw deleteLimit(settings.zipMaxFiles, { ...err.details, ...(budget ? { batch: true } : {}) });
       throw err;
     }
+    if (budget) {
+      budget.files -= walk.files.length;
+      budget.entries -= walk.visited;
+    }
+    return walk;
+  } finally {
+    release();
+  }
+}
+
+/**
+ * Remove a folder and everything in it. Links are removed, never followed
+ * (each folder is lstat-ed before it is read, and again before its contents
+ * are removed). SFTP has no unlinkat, so every unlink/rmdir goes by path;
+ * before each one the real path of the folder it acts in must still be the
+ * one the walk started from (TREE_CHANGED otherwise), so a folder swapped
+ * for a link mid-delete can't redirect it outside the tree. A tree someone
+ * else could change is refused up front (UNSAFE_TREE). Holds a transfer
+ * slot while it runs.
+ * @returns {Promise<{ fileCount: number, dirCount: number }>} what was removed
+ */
+async function removeTree(rec, sftp, root, settings, counts, { walk: prewalk = null, rootAttrs = null } = {}) {
+  const walk = prewalk || (await walkForDelete(rec, sftp, root, settings));
+  assertSafeTree(root, rootAttrs || (await lstatOrNull(sftp, root)), walk, await loginUidOf(rec, sftp));
+  const release = acquireSlot(rec, Symbol('delete'));
+  try {
+    let realRoot;
+    try {
+      realRoot = await call(sftp, 'realpath', root);
+    } catch {
+      throw treeChanged(root);
+    }
     const absOf = (rel) => (rel ? `${root === '/' ? '' : root}/${rel}` : root);
+    const realOf = (rel) => (rel ? `${realRoot === '/' ? '' : realRoot}/${rel}` : realRoot);
+    const parentRel = (rel) => (rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '');
+    // The folder `abs` must still really be `expected`.
+    const assertWhere = async (abs, expected) => {
+      let real;
+      try {
+        real = await call(sftp, 'realpath', abs);
+      } catch {
+        throw treeChanged(abs);
+      }
+      if (real !== expected) {
+        logger.warn('sftpService: recursive delete stopped, tree changed', { sessionId: rec.id });
+        throw treeChanged(abs);
+      }
+    };
+
     const byParent = new Map();
     for (const f of [...walk.files.map((x) => x.rel), ...walk.others.map((x) => x.rel)]) {
-      const parent = f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : '';
+      const parent = parentRel(f);
       if (!byParent.has(parent)) byParent.set(parent, []);
       byParent.get(parent).push(f);
     }
@@ -1044,6 +1195,7 @@ async function removeTree(rec, sftp, root, settings, counts) {
         continue;
       }
       for (const rel of byParent.get(dirRel) || []) {
+        await assertWhere(absOf(dirRel), realOf(dirRel));
         try {
           await call(sftp, 'unlink', absOf(rel));
           counts.fileCount += 1;
@@ -1057,6 +1209,8 @@ async function removeTree(rec, sftp, root, settings, counts) {
       if (gone.some((g) => isUnder(dirRel, g))) {
         throw new ApiError(409, `Folder changed while it was being deleted: ${absOf(dirRel)}`, { code: 'NOT_EMPTY' });
       }
+      if (dirRel) await assertWhere(absOf(parentRel(dirRel)), realOf(parentRel(dirRel)));
+      else await assertWhere(posix.dirname(root), posix.dirname(realRoot));
       try {
         await call(sftp, 'rmdir', absOf(dirRel));
         counts.dirCount += 1;
@@ -1073,7 +1227,7 @@ async function removeTree(rec, sftp, root, settings, counts) {
 }
 
 /** Delete one item (file, link, empty folder, or with `recursive` a whole folder). Audited. */
-async function removeOne(rec, owner, sftp, settings, target, { recursive }) {
+async function removeOne(rec, owner, sftp, settings, target, { recursive, walk = null }) {
   const counts = { fileCount: 0, dirCount: 0 };
   let attrs;
   try {
@@ -1083,7 +1237,7 @@ async function removeOne(rec, owner, sftp, settings, target, { recursive }) {
       if (!found) throw new ApiError(404, `No such file or folder: ${target}`, { code: 'PATH_NOT_FOUND' });
       const kind = typeOf(found.mode);
       if (kind === 'dir' && recursive) {
-        await removeTree(rec, sftp, target, settings, counts);
+        await removeTree(rec, sftp, target, settings, counts, { walk, rootAttrs: found });
         return found;
       }
       try {
@@ -1135,8 +1289,8 @@ export async function removeMany(sessionId, owner, { paths, recursive = false })
   const deleted = [];
   const failed = [];
   const seen = new Set();
+  const targets = [];
   for (const raw of paths) {
-    assertLive(rec);
     let target;
     try {
       target = resolvePath(raw, home);
@@ -1146,8 +1300,42 @@ export async function removeMany(sessionId, owner, { paths, recursive = false })
     }
     if (seen.has(target)) continue;
     seen.add(target);
+    targets.push(target);
+  }
+
+  // Recursive: every folder of the batch is walked first against ONE
+  // zipMaxFiles budget, so a batch of many big folders can't multiply the
+  // limit — and nothing is deleted when the whole lot is too much.
+  const walks = new Map();
+  if (recursive) {
+    const budget = { files: settings.zipMaxFiles, entries: settings.zipMaxFiles + ZIP_EXTRA_ENTRIES };
+    for (const target of targets) {
+      assertLive(rec);
+      if (target === '/') continue;
+      const found = await lstatOrNull(sftp, target).catch(() => null);
+      if (!found || typeOf(found.mode) !== 'dir') continue;
+      try {
+        walks.set(target, await walkForDelete(rec, sftp, target, settings, budget));
+      } catch (err) {
+        if (err?.code !== 'DELETE_LIMIT_EXCEEDED') continue; // reported per item below
+        await audit(rec, owner, `${ACTIONS.delete}.denied`, {
+          path: target,
+          recursive: true,
+          count: targets.length,
+          reason: 'DELETE_LIMIT_EXCEEDED',
+        });
+        throw new ApiError(413, `Too much to delete in one go (limit ${settings.zipMaxFiles} files across the selection). Nothing was deleted.`, {
+          code: 'DELETE_LIMIT_EXCEEDED',
+          details: { maxFiles: settings.zipMaxFiles, batch: true },
+        });
+      }
+    }
+  }
+
+  for (const target of targets) {
+    assertLive(rec);
     try {
-      await removeOne(rec, owner, sftp, settings, target, { recursive });
+      await removeOne(rec, owner, sftp, settings, target, { recursive, walk: walks.get(target) || null });
       deleted.push(target);
     } catch (err) {
       if (rec.ended) throw sessionGone();
@@ -1452,7 +1640,7 @@ export async function beginChunk(sessionId, owner, { uploadId, index, sha256 }) 
       details: { retryAfterSeconds: 1 },
     });
   }
-  const releaseSlot = acquireSlot(rec.id, `up:${uploadId}`);
+  const releaseSlot = acquireSlot(rec, `up:${uploadId}`);
   u.inflight.add(i);
   userChunksInFlight.set(rec.userId, userCount + 1);
 
@@ -1723,6 +1911,9 @@ async function walkFrom(
   // keepAll (recursive delete): every non-folder entry, links and "other"
   // included, by the folder that holds it — they are removed, not followed.
   const others = [];
+  // keepAll: the lstat of every folder walked (rel -> attrs), for the
+  // recursive delete's "can someone else change this tree?" check.
+  const dirAttrs = new Map();
   let totalBytes = seed.totalBytes || 0;
   let visited = seed.visited || 0;
   const tooBig = (extra) => zipLimit(maxFiles, maxBytes, extra);
@@ -1741,6 +1932,7 @@ async function walkFrom(
         skipped.push({ path: rel, reason: typeOf(attrs.mode) === 'symlink' ? 'symbolic link (not followed)' : 'not a regular file' });
         continue;
       }
+      if (keepAll) dirAttrs.set(rel, attrs);
     }
     let items;
     try {
@@ -1777,7 +1969,7 @@ async function walkFrom(
       }
     }
   }
-  return keepAll ? { files, dirs, skipped, totalBytes, others } : { files, dirs, skipped, totalBytes };
+  return keepAll ? { files, dirs, skipped, totalBytes, others, dirAttrs, visited } : { files, dirs, skipped, totalBytes };
 }
 
 /** The zip limits still hold for a walk done earlier (settings may have tightened). */
@@ -1787,7 +1979,7 @@ function checkWalkLimits(walk, { maxFiles, maxBytes }) {
 
 /** Walk for a zip while holding one of the session's transfer slots. */
 async function walkHoldingSlot(rec, sftp, root, settings, names = null) {
-  const release = acquireSlot(rec.id, Symbol('zip-walk'));
+  const release = acquireSlot(rec, Symbol('zip-walk'));
   try {
     const limits = { maxFiles: settings.zipMaxFiles, maxBytes: settings.maxBytes };
     return names ? await walkSelection(sftp, root, names, limits) : await walkTree(sftp, root, limits);
@@ -1835,9 +2027,14 @@ function rememberWalk(st, ticket, walk) {
 }
 
 /** POST /sessions/:id/files/download-ticket */
-export async function createDownloadTicket(sessionId, owner, { path, paths, kind = 'file' }) {
+export async function createDownloadTicket(sessionId, owner, { path, paths, kind = 'file', purpose = 'download' }) {
   const multi = Array.isArray(paths);
   if (multi && kind !== 'zip') throw new ApiError(400, 'Several items can only be downloaded as a zip', { code: 'INVALID_PATH' });
+  const drag = purpose === 'drag';
+  if (drag && (multi || kind !== 'file')) {
+    throw new ApiError(400, 'A drag ticket is for one file', { code: 'INVALID_PATH' });
+  }
+  const ttlSeconds = drag ? DRAG_TICKET_TTL_SECONDS : TICKET_TTL_SECONDS;
   const action = kind === 'zip' ? ACTIONS.download_zip : ACTIONS.download;
   const { rec, settings, sftp, home } = await context(sessionId, owner, {
     need: 'DOWNLOAD',
@@ -1905,7 +2102,7 @@ export async function createDownloadTicket(sessionId, owner, { path, paths, kind
   assertLive(rec);
 
   const ticket = crypto.randomBytes(32).toString('base64url');
-  const expiresAt = new Date(Date.now() + TICKET_TTL_SECONDS * 1000);
+  const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
   await redis
     .multi()
     .hset(TICKET_KEY(ticket), {
@@ -1915,10 +2112,11 @@ export async function createDownloadTicket(sessionId, owner, { path, paths, kind
       path: target,
       kind,
       ...(multi ? { names: JSON.stringify(selection.names) } : {}),
+      ...(drag ? { singleUse: '1' } : {}),
       ip: owner.ip || '',
       userAgent: owner.userAgent || '',
     })
-    .expire(TICKET_KEY(ticket), TICKET_TTL_SECONDS)
+    .expire(TICKET_KEY(ticket), ttlSeconds)
     .exec();
   if (rec.ended) {
     await redis.del(TICKET_KEY(ticket)).catch(() => {});
@@ -1933,6 +2131,7 @@ export async function createDownloadTicket(sessionId, owner, { path, paths, kind
     ticket,
     url: `/api/file-download?t=${encodeURIComponent(ticket)}`,
     expiresAt: expiresAt.toISOString(),
+    ...(drag ? { purpose: 'drag', singleUse: true } : {}),
     ...(extra.size !== undefined ? { size: extra.size } : {}),
     ...(extra.fileCount !== undefined ? { fileCount: extra.fileCount } : {}),
     ...(multi ? { filename: `${selectionZipName(target, selection.names.length)}.zip`, itemCount: selection.names.length } : {}),
@@ -1945,7 +2144,8 @@ function ticketInvalid() {
 
 /**
  * Resolve a ticket into a live, still-permitted download. Reusable for its
- * 10 minutes (Range resume opens many requests) but only while its hub
+ * 10 minutes (Range resume opens many requests; a drag ticket: once, within
+ * 60 s) but only while its hub
  * session lives and the mode still allows downloads, and only from the
  * client address that first redeemed it: a link that leaks (copied into a
  * chat, a proxy log) is useless from anywhere else.
@@ -1967,6 +2167,11 @@ async function redeemTicket(ticket, clientIp) {
   if (meta.boundIp !== ip) {
     logger.warn('sftpService: download ticket used from a second address', { sessionId: meta.sessionId });
     throw ticketInvalid();
+  }
+  // Drag tickets: one redemption, then gone (no Range resume).
+  if (meta.singleUse === '1') {
+    const first = await redis.hsetnx(TICKET_KEY(ticket), 'redeemed', '1');
+    if (first !== 1) throw ticketInvalid();
   }
   const owner = { userId: meta.userId, orgId: meta.orgId, ip: meta.ip || null, userAgent: meta.userAgent || undefined };
   return { meta, owner };
@@ -2059,7 +2264,7 @@ async function serveFile({ rec, settings, sftp }, owner, meta, req, res, { shoul
     return;
   }
 
-  const release = acquireSlot(rec.id, Symbol('download'));
+  const release = acquireSlot(rec, Symbol('download'));
   const startedAt = Date.now();
   let handle;
   try {
@@ -2070,11 +2275,19 @@ async function serveFile({ rec, settings, sftp }, owner, meta, req, res, { shoul
   }
   const reader = new SftpRangeReader(sftp, handle, start, end + 1);
   let bytesSent = 0;
+  let stalled = false;
+  const watchdog = stallWatchdog(() => {
+    stalled = true;
+    logger.warn('sftpService: download stalled, closing it', { sessionId: rec.id });
+    res.destroy();
+  });
   reader.on('data', (b) => {
     bytesSent += b.length;
+    watchdog.bump();
   });
 
   const done = async () => {
+    watchdog.stop();
     release();
     await closeHandle(sftp, handle);
     if (await shouldAudit(!!range)) {
@@ -2084,6 +2297,7 @@ async function serveFile({ rec, settings, sftp }, owner, meta, req, res, { shoul
         bytesSent,
         durationMs: Date.now() - startedAt,
         ...(range ? { range: `${start}-${end}` } : {}),
+        ...(stalled ? { stalled: true } : {}),
       });
       if (await firstRecord()) await recordTransfer(rec, { action: 'download', path: meta.path, size });
     }
@@ -2133,7 +2347,7 @@ async function serveZip({ rec, settings, sftp }, owner, meta, res, { shouldAudit
   if (typeOf(attrs.mode) !== 'dir') throw new ApiError(400, `Not a folder: ${root}`, { code: 'NOT_A_DIRECTORY' });
 
   // The slot is taken before the walk: walking is real work on the target.
-  const release = acquireSlot(rec.id, Symbol('zip'));
+  const release = acquireSlot(rec, Symbol('zip'));
   // Before the first byte: once headers are out, a limit can only cut the
   // download short, which looks like a network error. The walk done when the
   // ticket was minted is reused (re-checked against the current limits).
@@ -2174,11 +2388,19 @@ async function serveZip({ rec, settings, sftp }, owner, meta, res, { shouldAudit
   });
   let current = null;
   let bytesSent = 0;
+  let stalled = false;
+  const watchdog = stallWatchdog(() => {
+    stalled = true;
+    logger.warn('sftpService: zip download stalled, closing it', { sessionId: rec.id });
+    res.destroy();
+  });
   zip.outputStream.on('data', (b) => {
     bytesSent += b.length;
+    watchdog.bump();
   });
   zip.outputStream.pipe(res);
   res.on('close', () => {
+    watchdog.stop();
     if (res.writableFinished) return;
     aborted = true;
     onAbort();
@@ -2268,6 +2490,7 @@ async function serveZip({ rec, settings, sftp }, owner, meta, res, { shouldAudit
       await Promise.race([finishedAsync(res).catch(() => {}), abortedPromise]);
     }
   } finally {
+    watchdog.stop();
     release();
     if (audited) {
       await audit(rec, owner, ACTIONS.download_zip, {
@@ -2279,6 +2502,7 @@ async function serveZip({ rec, settings, sftp }, owner, meta, res, { shouldAudit
         bytesSent,
         durationMs: Date.now() - startedAt,
         ...(aborted ? { aborted: true } : {}),
+        ...(stalled ? { stalled: true } : {}),
       });
       if (await firstRecord()) await recordTransfer(rec, { action: 'download_zip', path: root, size: totalBytes });
     }
@@ -2345,4 +2569,10 @@ export default {
 };
 
 // Exported for tests only.
-export const __testing = { states, userChunksInFlight, cleanupSession, walkTree, walkSelection, resolvePath, SftpRangeReader, ChunkWriter };
+export const __testing = {
+  userSlots,
+  setTransferStallMs: (ms) => {
+    transferStallMs = ms == null ? TRANSFER_STALL_MS : ms;
+  },
+  states,
+  userChunksInFlight, cleanupSession, walkTree, walkSelection, resolvePath, SftpRangeReader, ChunkWriter };

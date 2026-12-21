@@ -17,24 +17,29 @@ function DropOverlay({ state, currentDir }) {
   const name = state.dir ? (state.dir === '/' ? '/' : baseName(state.dir)) : '';
 
   if (external && !toFolder) {
+    // The backdrop covers the whole panel edge to edge (its own stacking
+    // context, above the rows) so a focused row's ring can't show through in
+    // the margin around the dashed box; the box keeps its inset look.
     return (
-      <div
-        className={cn(
-          'pointer-events-none absolute inset-2 z-20 flex flex-col items-center justify-center gap-2 rounded-lg border-2 border-dashed bg-card/90 text-center backdrop-blur-sm',
-          state.enabled ? 'border-primary' : 'border-destructive/50'
-        )}
-      >
-        {state.enabled ? <Upload className="h-7 w-7 text-primary" aria-hidden="true" /> : <Ban className="h-7 w-7 text-destructive" aria-hidden="true" />}
-        <p className="text-sm font-medium text-foreground">
-          {state.enabled ? (
-            <>
-              Drop to upload to <span className="font-mono">{currentDir}</span>
-            </>
-          ) : (
-            state.reason
+      <div data-testid="files-drop-overlay" className="pointer-events-none absolute inset-0 isolate z-20 bg-card/90 p-2 backdrop-blur-sm">
+        <div
+          className={cn(
+            'flex h-full w-full flex-col items-center justify-center gap-2 rounded-lg border-2 border-dashed text-center',
+            state.enabled ? 'border-primary' : 'border-destructive/50'
           )}
-        </p>
-        {state.enabled && <p className="text-xs text-muted-foreground">Files and folders. Drop onto a folder to upload into it.</p>}
+        >
+          {state.enabled ? <Upload className="h-7 w-7 text-primary" aria-hidden="true" /> : <Ban className="h-7 w-7 text-destructive" aria-hidden="true" />}
+          <p className="text-sm font-medium text-foreground">
+            {state.enabled ? (
+              <>
+                Drop to upload to <span className="font-mono">{currentDir}</span>
+              </>
+            ) : (
+              state.reason
+            )}
+          </p>
+          {state.enabled && <p className="text-xs text-muted-foreground">Files and folders. Drop onto a folder to upload into it.</p>}
+        </div>
       </div>
     );
   }

@@ -35,6 +35,10 @@ const browseLimiter = userRateLimiter({ keyPrefix: 'rl:ft-browse', windowSeconds
 // folder on the target).
 const mutateLimiter = userRateLimiter({ keyPrefix: 'rl:ft-mutate', windowSeconds: 60, max: 120 });
 const ticketLimiter = userRateLimiter({ keyPrefix: 'rl:ft-ticket', windowSeconds: 60, max: 60 });
+// Drag tickets (purpose "drag": one file, 60 s, one redemption) have their own
+// bucket, so drags can never use up the budget of real downloads.
+const dragTicketLimiter = userRateLimiter({ keyPrefix: 'rl:ft-drag-ticket', windowSeconds: 60, max: 30 });
+const pickTicketLimiter = (req, res, next) => (req.body?.purpose === 'drag' ? dragTicketLimiter : ticketLimiter)(req, res, next);
 // Chunk PUTs: generous (1 MiB chunks on a fast link are many per second);
 // memory is bounded by the in-flight caps in the service, not by this.
 const chunkLimiter = userRateLimiter({ keyPrefix: 'rl:ft-chunk', windowSeconds: 60, max: 3000 });
@@ -220,13 +224,15 @@ router.delete(
 
 router.post(
   '/sessions/:id/files/download-ticket',
-  ticketLimiter,
+  pickTicketLimiter,
   validate(
     Joi.object({
       path: pathString,
       // Several selected items of one folder as one zip (2.2.0).
       paths: Joi.array().items(pathString.required()).min(1).max(sftpService.MAX_ZIP_ITEMS),
       kind: Joi.string().valid('file', 'zip').default('file'),
+      // "drag": a drag-out-of-the-browser link — one file, 60 s, one use.
+      purpose: Joi.string().valid('download', 'drag').default('download'),
     }).xor('path', 'paths') // `paths` needs kind "zip" (checked by the service)
   ),
   asyncHandler(async (req, res) => {
