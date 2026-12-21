@@ -266,7 +266,7 @@ describe('browse, mkdir, rename, delete', () => {
     expect(nd.body.error.code).toBe('NOT_A_DIRECTORY');
   });
 
-  live('unreadable folder → PERMISSION_DENIED', async () => {
+  live('unreadable folder → SFTP_PERMISSION_DENIED', async () => {
     const s = await openSession('FULL');
     const locked = s.local(`${HOME}/locked`);
     await fsp.mkdir(locked);
@@ -275,7 +275,7 @@ describe('browse, mkdir, rename, delete', () => {
       const res = await auth(request(app).get(`${api(s)}/files`)).query({ path: 'locked' });
       if (process.getuid?.() === 0) return; // root reads anything
       expect(res.status).toBe(403);
-      expect(res.body.error.code).toBe('PERMISSION_DENIED');
+      expect(res.body.error.code).toBe('SFTP_PERMISSION_DENIED');
     } finally {
       await fsp.chmod(locked, 0o755);
     }
@@ -621,12 +621,14 @@ describe('downloads', () => {
     await fsp.writeFile(path.join(base, 'sub/b.log'), crypto.randomBytes(200 * 1024));
     await fsp.writeFile(path.join(base, 'sub/deeper/ünï.txt'), 'unicode');
     await fsp.symlink('/etc/passwd', path.join(base, 'passwd-link'));
+    // A legal POSIX name that a zip reader would treat as "../evil.txt".
+    await fsp.writeFile(path.join(base, '..\\evil.txt'), 'evil');
     await fsp.writeFile(path.join(base, 'secret.key'), 'nope');
     await fsp.chmod(path.join(base, 'secret.key'), 0o000);
 
     const t = await auth(request(app).post(`${api(s)}/files/download-ticket`)).send({ path: 'logs', kind: 'zip' });
     expect(t.status).toBe(200);
-    expect(t.body.data.fileCount).toBe(4);
+    expect(t.body.data.fileCount).toBe(5);
     const res = await request(app).get(t.body.data.url).buffer(true).parse(binary);
     expect(res.status).toBe(200);
     expect(res.headers['content-type']).toBe('application/zip');
@@ -636,7 +638,7 @@ describe('downloads', () => {
     const zip = new AdmZip(res.body);
     const names = zip.getEntries().map((e) => e.entryName).sort();
     expect(names).toEqual(
-      expect.arrayContaining(['logs/a.log', 'logs/sub/b.log', 'logs/sub/deeper/ünï.txt', 'logs/empty/', 'logs/_shellius_skipped.txt'])
+      expect.arrayContaining(['logs/a.log', 'logs/sub/b.log', 'logs/sub/deeper/ünï.txt', 'logs/empty/', 'logs/.._evil.txt', 'logs/_shellius_skipped.txt'])
     );
     expect(names).not.toContain('logs/passwd-link');
     expect(zip.readAsText('logs/a.log')).toBe('alpha\n'.repeat(1000));
@@ -650,7 +652,7 @@ describe('downloads', () => {
 
     await new Promise((r) => setTimeout(r, 50));
     const row = await lastAudit('session.file.download_zip', s.id);
-    expect(row.metadata).toMatchObject({ path: `${HOME}/logs`, fileCount: process.getuid?.() === 0 ? 4 : 3, skippedCount: process.getuid?.() === 0 ? 1 : 2 });
+    expect(row.metadata).toMatchObject({ path: `${HOME}/logs`, fileCount: process.getuid?.() === 0 ? 5 : 4, skippedCount: process.getuid?.() === 0 ? 1 : 2 });
     await fsp.chmod(path.join(base, 'secret.key'), 0o600);
   });
 

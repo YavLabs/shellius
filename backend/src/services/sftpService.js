@@ -188,7 +188,7 @@ function sftpError(err, path, { failure } = {}) {
     case SFTP.NO_SUCH_FILE:
       return new ApiError(404, `No such file or folder: ${path}`, { code: 'PATH_NOT_FOUND' });
     case SFTP.PERMISSION_DENIED:
-      return new ApiError(403, `Permission denied: ${path}`, { code: 'PERMISSION_DENIED' });
+      return new ApiError(403, `Permission denied: ${path}`, { code: 'SFTP_PERMISSION_DENIED' });
     case SFTP.FAILURE:
       if (failure) return failure;
       return new ApiError(409, `The server refused the operation on ${path}`, { code: 'SFTP_FAILURE' });
@@ -1215,6 +1215,20 @@ async function serveFile({ rec, sftp }, owner, meta, req, res, firstResponse, is
   reader.pipe(res);
 }
 
+/**
+ * Entry name inside the zip. A POSIX file name may contain a backslash,
+ * which zip tools (and yazl) treat as a separator — `..\\x` would become a
+ * path escaping the extraction folder, and yazl refuses it outright,
+ * killing the whole archive mid-stream. Backslashes become `_`.
+ */
+function zipSegment(name) {
+  return name.replace(/\\/g, '_');
+}
+
+function zipName(rel) {
+  return rel.split('/').map(zipSegment).join('/');
+}
+
 async function serveZip({ rec, settings, sftp }, owner, meta, res, firstResponse) {
   const root = meta.path;
   const attrs = await lstatOrNull(sftp, root);
@@ -1273,8 +1287,9 @@ async function serveZip({ rec, settings, sftp }, owner, meta, res, firstResponse
   let fileCount = 0;
   let totalBytes = 0;
   try {
-    const prefix = `${folder}/`;
-    for (const d of walk.dirs) zip.addEmptyDirectory(prefix + d);
+    // A leading "C:" would read as a drive letter to yazl and to Windows.
+    const prefix = `${zipSegment(folder).replace(/:/g, '_')}/`;
+    for (const d of walk.dirs) zip.addEmptyDirectory(prefix + zipName(d));
 
     // One file open at a time: the next is added only after the previous
     // stream ended, which yazl consumes in order.
@@ -1302,7 +1317,7 @@ async function serveZip({ rec, settings, sftp }, owner, meta, res, firstResponse
         if (!safe.writableEnded) safe.end();
       });
       reader.pipe(safe);
-      zip.addReadStreamLazy(prefix + f.rel, {
+      zip.addReadStreamLazy(prefix + zipName(f.rel), {
         mtime: f.mtime ? new Date(f.mtime * 1000) : new Date(),
         mode: 0o100000 | (f.mode & 0o777),
         compress: true,
