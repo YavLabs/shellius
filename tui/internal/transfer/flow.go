@@ -89,6 +89,32 @@ func (e *KeyDownloadDisabledError) Error() string {
 	return b.String()
 }
 
+// FilesOnlyReadOnlyError is the refusal for a files-only grant without
+// upload: a downloaded key would allow writes, so native sftp/scp can't be
+// given one. The web Files page can, because Shellius enforces the mode.
+type FilesOnlyReadOnlyError struct {
+	// Message is the API's own sentence.
+	Message string
+	// FilesURL opens the Files page.
+	FilesURL string
+}
+
+func (e *FilesOnlyReadOnlyError) Error() string {
+	var b strings.Builder
+	msg := e.Message
+	if strings.TrimSpace(msg) == "" {
+		msg = api.FilesOnlyReadOnlyMessage
+	}
+	b.WriteString(msg)
+	b.WriteString("\nsftp/scp with a downloaded key could also upload, change and delete files, so this")
+	b.WriteString("\naccess is only available on the Files page in the Shellius web app.")
+	if e.FilesURL != "" {
+		b.WriteString("\n  ")
+		b.WriteString(e.FilesURL)
+	}
+	return b.String()
+}
+
 // ErrNoAccess is returned when there is no grant and none was requested.
 var ErrNoAccess = errors.New("no active SSH access")
 
@@ -125,6 +151,9 @@ func Acquire(ctx context.Context, c API, opts Options, p Prompter) (Grant, error
 
 	creds, err := c.GetSshCredentials(reqID)
 	if err != nil {
+		if api.IsFilesOnlyReadOnly(err) {
+			return Grant{}, &FilesOnlyReadOnlyError{Message: tui.ErrorText(err), FilesURL: filesPageURL(opts.ServerURL)}
+		}
 		if tui.IsKeyDownloadDisabled(err) {
 			return Grant{}, &KeyDownloadDisabledError{
 				Message: tui.ErrorText(err),
@@ -317,4 +346,13 @@ func webTerminalURL(serverURL, requestID string) string {
 		return ""
 	}
 	return base + "/terminal?requestId=" + url.QueryEscape(requestID)
+}
+
+// filesPageURL is the web app's Files page.
+func filesPageURL(serverURL string) string {
+	base := strings.TrimRight(serverURL, "/")
+	if base == "" {
+		return ""
+	}
+	return base + "/files"
 }

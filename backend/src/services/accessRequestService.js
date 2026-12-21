@@ -851,6 +851,85 @@ export async function review({ requestId, reviewerId, decision, approvedDuration
 // Public API — generateSshCredentials
 // ---------------------------------------------------------------------------
 
+/** Refusal for an SSH use (shell, Files, key download) of a non-SSH grant. */
+export const WRONG_PROTOCOL_MESSAGE =
+  'This access request is for RDP. Request SSH access to open a terminal, Files or download a key.';
+
+/**
+ * Throw 403 WRONG_PROTOCOL unless the request is an SSH grant. An RDP
+ * approval is evaluated without the SSH principal allow-list (submit()), so
+ * it must never be turned into a certificate, a terminal or a Files session.
+ */
+export function assertSshProtocol(accessRequest) {
+  if ((accessRequest?.protocol || 'SSH') !== 'SSH') {
+    throw new ApiError(403, WRONG_PROTOCOL_MESSAGE, { code: 'WRONG_PROTOCOL' });
+  }
+}
+
+/**
+ * The access type an approved request has *now* (narrow only): FILES_ONLY
+ * when it was approved that way, or when the policy that governs it has been
+ * made files-only since (the review() rule, applied at every use, so an
+ * approval granted before the policy changed can't keep opening shells). The
+ * narrowing is written back (and audited) so every surface agrees. RDP is
+ * never files-only. One policy lookup.
+ *
+ * @param {object} accessRequest - row with id, orgId, requesterId, serverId, protocol, accessType, requestedPrincipal, breakGlass
+ * @returns {Promise<'SHELL'|'FILES_ONLY'>}
+ */
+export async function effectiveAccessType(accessRequest) {
+  if (accessRequest.accessType === 'FILES_ONLY') return 'FILES_ONLY';
+  if ((accessRequest.protocol || 'SSH') !== 'SSH') return 'SHELL';
+  const policy = accessRequest.breakGlass
+    ? await policyService.findBreakGlassPolicy({
+        orgId: accessRequest.orgId,
+        userId: accessRequest.requesterId,
+        serverId: accessRequest.serverId,
+      })
+    : await policyService.findApproverPolicy({
+        orgId: accessRequest.orgId,
+        userId: accessRequest.requesterId,
+        serverId: accessRequest.serverId,
+        requestedPrincipal: accessRequest.requestedPrincipal || undefined,
+      });
+  if (!policy?.filesOnly) return 'SHELL';
+  const { count } = await prisma.accessRequest.updateMany({
+    where: { id: accessRequest.id, accessType: 'SHELL' },
+    data: { accessType: 'FILES_ONLY' },
+  });
+  if (count) {
+    await writeAudit(accessRequest.orgId, accessRequest.requesterId, 'access_request.narrowed_files_only', accessRequest.id, {
+      policyId: policy.id,
+      policyName: policy.name,
+      reason: 'policy_files_only',
+    }).catch(() => {});
+  }
+  accessRequest.accessType = 'FILES_ONLY';
+  return 'FILES_ONLY';
+}
+
+/** Refusal for a downloaded key / CLI credentials on a files-only grant without upload. */
+export const FILES_ONLY_READ_ONLY_MESSAGE = 'Use the Files page in Shellius — this access is download-only';
+
+/**
+ * A downloaded key (and the CLI's sftp/scp) gets everything SFTP allows —
+ * read AND write — because a certificate can't carry a read-only flag. So a
+ * files-only grant may leave Shellius as a key only when it already allows
+ * upload (fileTransferMode FULL); DOWNLOAD/NONE stay on the Files page,
+ * where the hub enforces the mode.
+ */
+export function assertKeyDownloadMatchesMode(accessRequest, accessType) {
+  if (accessType !== 'FILES_ONLY') return;
+  if (accessRequest.fileTransferMode === 'FULL') return;
+  throw new ApiError(
+    403,
+    accessRequest.fileTransferMode === 'NONE'
+      ? 'Use the Files page in Shellius — this access does not allow file transfer with a downloaded key'
+      : FILES_ONLY_READ_ONLY_MESSAGE,
+    { code: 'FILES_ONLY_READ_ONLY' }
+  );
+}
+
 /**
  * Generate ephemeral SSH credentials (Ed25519 private key + signed CA cert).
  * The private key is NEVER stored server-side — returned once and zeroed.
@@ -876,6 +955,7 @@ export async function generateSshCredentials({
   callerRole,
   callerPermissions,
   principalOverride,
+  accessTypeChecked = false,
 }) {
   if (!requestId) throw new ApiError(400, 'requestId is required');
   if (!callerId) throw new ApiError(400, 'callerId is required');
@@ -892,6 +972,8 @@ export async function generateSshCredentials({
   if (accessRequest.requesterId !== callerId) {
     throw new ApiError(403, 'Only the requester may download credentials for this request');
   }
+  // An RDP grant never becomes an SSH certificate (WRONG_PROTOCOL).
+  assertSshProtocol(accessRequest);
   if (accessRequest.status !== 'APPROVED') {
     throw new ApiError(409, `Access request is not approved (status: ${accessRequest.status})`);
   }
@@ -900,6 +982,9 @@ export async function generateSshCredentials({
   if (!accessRequest.expiresAt || accessRequest.expiresAt <= now) {
     throw new ApiError(410, 'Access request has expired');
   }
+  // A policy made files-only since approval narrows the certificate too.
+  // (connectionTarget has already done this lookup and written it back.)
+  if (!accessTypeChecked) await effectiveAccessType(accessRequest);
 
   const remainingSeconds = Math.floor((accessRequest.expiresAt.getTime() - now.getTime()) / 1000);
   if (remainingSeconds < 60) {
@@ -1853,6 +1938,9 @@ export default {
   submit,
   review,
   generateSshCredentials,
+  assertSshProtocol,
+  effectiveAccessType,
+  assertKeyDownloadMatchesMode,
   generateRdpFile,
   revoke,
   list,

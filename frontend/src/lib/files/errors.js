@@ -15,6 +15,8 @@ const FILES_MESSAGES = {
   TOO_MANY_ITEMS: 'Too many items selected for one zip (at most 1,000).',
   INVALID_ACCESS_TYPE: 'Files-only access is for SSH servers. RDP access always opens a desktop.',
   FILES_ONLY_POLICY: 'The policy for this server allows files-only access, so RDP is not available on it.',
+  WRONG_PROTOCOL: 'This access request is for RDP. Request SSH access to use Files, a terminal or a downloaded key.',
+  FILES_ONLY_READ_ONLY: 'Use the Files page in Shellius — this access is download-only, so no key can be downloaded for it.',
 };
 
 export function filesErrorMessage(err, fallback) {

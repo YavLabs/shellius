@@ -783,6 +783,12 @@ func isKeyDownloadDisabled(err error) bool {
 		if httpErr.Code == "PERMISSION_DENIED" {
 			return false
 		}
+		// Neither is "key download is off, use the web terminal": a
+		// download-only files grant can't use a terminal at all, and an RDP
+		// grant has no SSH side. Show the API's own sentence instead.
+		if httpErr.Code == api.CodeFilesOnlyReadOnly || httpErr.Code == api.CodeWrongProtocol {
+			return false
+		}
 		msg := strings.ToLower(httpErr.Message)
 		// The route's two policy refusals: a stored-identity server and a
 		// policy with no allowKeyDownload. Both name the web terminal.

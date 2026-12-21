@@ -137,6 +137,30 @@ const (
 // access; the CLI says the same.
 const FilesOnlyMessage = "This access is files only — open it from Files"
 
+// Codes from POST /api/access-requests/:id/ssh-credentials (and the web
+// terminal) that are not policy "key download disabled" refusals.
+const (
+	// CodeFilesOnlyReadOnly: a files-only grant without upload. A downloaded
+	// key would allow writes, so the files stay on the web Files page.
+	CodeFilesOnlyReadOnly = "FILES_ONLY_READ_ONLY"
+	// CodeWrongProtocol: an RDP grant used for SSH.
+	CodeWrongProtocol = "WRONG_PROTOCOL"
+)
+
+// FilesOnlyReadOnlyMessage is the backend's refusal for CodeFilesOnlyReadOnly.
+const FilesOnlyReadOnlyMessage = "Use the Files page in Shellius — this access is download-only"
+
+// IsFilesOnlyReadOnly reports whether err is the FILES_ONLY_READ_ONLY refusal.
+func IsFilesOnlyReadOnly(err error) bool { return hasCode(err, CodeFilesOnlyReadOnly) }
+
+// IsWrongProtocol reports whether err is the WRONG_PROTOCOL refusal.
+func IsWrongProtocol(err error) bool { return hasCode(err, CodeWrongProtocol) }
+
+func hasCode(err error, code string) bool {
+	var httpErr *HTTPError
+	return errors.As(err, &httpErr) && httpErr.Code == code
+}
+
 // IsFilesOnly reports whether the request only grants SFTP.
 func (r AccessRequest) IsFilesOnly() bool { return r.AccessType == AccessTypeFilesOnly }
 

@@ -448,6 +448,8 @@ router.post(
     if (ar.requesterId !== req.user.userId) {
       throw new ApiError(403, 'Only the requester may download credentials');
     }
+    // An RDP grant never becomes an SSH key (403 WRONG_PROTOCOL).
+    accessRequestService.assertSshProtocol(ar);
 
     // Credential-mode (Keystore) servers never expose their stored secret —
     // there is no ephemeral cert to hand out. Refuse with a plain 403 so
@@ -458,6 +460,16 @@ router.post(
         403,
         'This server uses a stored identity — SSH key download is not available. Use the web terminal instead.'
       );
+    }
+
+    // Files only without upload: a downloaded key would give read-write
+    // SFTP, so it stays on the Files page (403 FILES_ONLY_READ_ONLY). A
+    // policy made files-only since approval counts (narrowed here first).
+    let accessTypeChecked = false;
+    if (ar.status === 'APPROVED') {
+      const accessType = await accessRequestService.effectiveAccessType(ar);
+      accessRequestService.assertKeyDownloadMatchesMode(ar, accessType);
+      accessTypeChecked = true;
     }
 
     // Find any ALLOW policy in the org that permits key download.
@@ -484,6 +496,7 @@ router.post(
     const credentials = await accessRequestService.generateSshCredentials({
       requestId: req.params.id,
       callerId: req.user.userId,
+      accessTypeChecked,
     });
 
     // High-severity audit event distinct from the generic access_request.ssh_credentials

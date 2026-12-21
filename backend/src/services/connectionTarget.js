@@ -194,14 +194,27 @@ async function resolveAccessRequest({ purpose, userId, orgId, role, permissions,
   if (accessRequest.status !== 'APPROVED') {
     throw fail(`Access request is not approved (status: ${accessRequest.status})`, 1008, 409, 'ACCESS_REQUEST_NOT_APPROVED');
   }
+  // An RDP approval is not an SSH grant: it was evaluated without the SSH
+  // principal allow-list, so it must never open a shell, a Files session or
+  // mint a certificate (protocol=both servers would otherwise accept it).
+  if ((accessRequest.protocol || 'SSH') !== 'SSH') {
+    throw fail(accessRequestService.WRONG_PROTOCOL_MESSAGE, 1008, 403, 'WRONG_PROTOCOL');
+  }
   if (!accessRequest.expiresAt || accessRequest.expiresAt <= new Date()) {
     throw fail('Access request has expired', 1008, 410, 'ACCESS_REQUEST_EXPIRED');
   }
   // Files only (2.2.0): never a shell. Checked before any credential is
   // issued. For Keystore servers this is the whole enforcement (their stored
   // identity can't be restricted server-side); certificate-mode targets also
-  // enforce it themselves through force-command=internal-sftp.
-  const accessType = accessRequest.accessType === 'FILES_ONLY' ? 'FILES_ONLY' : 'SHELL';
+  // enforce it themselves through force-command=internal-sftp. A policy made
+  // files-only after approval narrows the request here too (one policy read).
+  let accessType;
+  try {
+    accessType = await accessRequestService.effectiveAccessType(accessRequest);
+  } catch (err) {
+    logger.error('connectionTarget: access type check failed', { requestId, error: err.message });
+    throw fail('Could not check the access policy', 1011, 503, 'POLICY_CHECK_FAILED');
+  }
   if (purpose === 'terminal' && accessType === 'FILES_ONLY') {
     throw fail(FILES_ONLY_MESSAGE, 4403, 403, 'FILES_ONLY_ACCESS');
   }
@@ -258,6 +271,7 @@ async function resolveAccessRequest({ purpose, userId, orgId, role, permissions,
       callerRole: role,
       callerPermissions: permissions,
       principalOverride,
+      accessTypeChecked: true,
     });
   } catch (err) {
     logger.error('connectionTarget: credential generation failed', { requestId, userId, error: err.message });

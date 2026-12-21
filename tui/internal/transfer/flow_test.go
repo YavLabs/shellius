@@ -385,6 +385,43 @@ func TestAcquirePermissionDeniedIsNotTreatedAsKeyDownloadDisabled(t *testing.T) 
 	}
 }
 
+func TestAcquireFilesOnlyReadOnlyPointsAtTheFilesPage(t *testing.T) {
+	f := newFake()
+	f.active = []map[string]interface{}{{"id": "ar-1", "status": "APPROVED", "serverId": "srv-1", "expiresAt": future(time.Hour)}}
+	f.credsErr = &apiErr{status: 403, code: "FILES_ONLY_READ_ONLY", message: api.FilesOnlyReadOnlyMessage}
+	c := testClient(t, f)
+
+	_, err := Acquire(context.Background(), c, Options{HostQuery: "web-01", ServerURL: c.BaseURL + "/"}, &stubPrompter{})
+	var ro *FilesOnlyReadOnlyError
+	if !errors.As(err, &ro) {
+		t.Fatalf("err = %T %v", err, err)
+	}
+	var kd *KeyDownloadDisabledError
+	if errors.As(err, &kd) {
+		t.Fatal("FILES_ONLY_READ_ONLY must not fall back to the web terminal")
+	}
+	msg := err.Error()
+	for _, want := range []string{api.FilesOnlyReadOnlyMessage, "Files page", c.BaseURL + "/files"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("message lacks %q:\n%s", want, msg)
+		}
+	}
+	if strings.Contains(msg, "/terminal") {
+		t.Errorf("message points at the terminal:\n%s", msg)
+	}
+}
+
+func TestAcquireWrongProtocolIsNotTreatedAsKeyDownloadDisabled(t *testing.T) {
+	f := newFake()
+	f.active = []map[string]interface{}{{"id": "ar-1", "status": "APPROVED", "serverId": "srv-1", "expiresAt": future(time.Hour)}}
+	f.credsErr = &apiErr{status: 403, code: "WRONG_PROTOCOL", message: "This access request is for RDP. Request SSH access to open a terminal, Files or download a key."}
+	_, err := Acquire(context.Background(), testClient(t, f), Options{HostQuery: "web-01"}, &stubPrompter{})
+	var kd *KeyDownloadDisabledError
+	if errors.As(err, &kd) || err == nil || !strings.Contains(err.Error(), "for RDP") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
 func TestClampDuration(t *testing.T) {
 	for in, want := range map[time.Duration]int{
 		0:                defaultDurationSec,
