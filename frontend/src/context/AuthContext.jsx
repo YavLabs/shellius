@@ -1,6 +1,7 @@
 import { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import api from '@/services/api';
 import { PERMISSIONS_STALE_EVENT } from '@/lib/permissions';
+import { clearFilesData } from '@/lib/files/prefs';
 
 const AuthContext = createContext(null);
 
@@ -143,6 +144,7 @@ export function AuthProvider({ children }) {
   const clearSession = useCallback(() => {
     localStorage.removeItem('accessToken');
     localStorage.removeItem('refreshToken');
+    clearFilesData();
     setAccessToken(null);
     setUser(null);
   }, []);
@@ -158,6 +160,8 @@ export function AuthProvider({ children }) {
     }
     localStorage.removeItem('accessToken');
     localStorage.removeItem('refreshToken');
+    // Files page recents name servers and paths: not for the next person.
+    clearFilesData();
     setAccessToken(null);
     setUser(null);
   }, []);
